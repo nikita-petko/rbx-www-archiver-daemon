@@ -1,8 +1,8 @@
 package main
 
 import (
+	"context"
 	"flag"
-	"os"
 	"os/signal"
 	"syscall"
 
@@ -32,11 +32,13 @@ func main() {
 
 	http.Setup()
 	alerting.Setup()
+	defer glog.Flush()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGABRT, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	if *flags.Pulse {
-		defer glog.Flush()
-
-		err := daemon.DoWork()
+		err := daemon.DoWork(ctx)
 		if err != nil {
 			glog.Fatalf("Error during work: %v", err)
 		}
@@ -44,22 +46,7 @@ func main() {
 		return
 	}
 
-	go daemon.Run()
-
-	// Wait for a signal to quit
-	daemon.CloseSignal = make(chan os.Signal, 1)
-
-	// We want to catch ALL signals to quit
-	signal.Notify(daemon.CloseSignal, syscall.SIGABRT, syscall.SIGINT, syscall.SIGTERM)
-	defer func() {
-		sig := <-daemon.CloseSignal
-
-		glog.Flush()
-
-		close(daemon.CloseSignal)
-
-		glog.Warningf("Received signal %s, exiting\n", sig)
-
-		os.Exit(0)
-	}()
+	if err := daemon.Run(ctx); err != nil {
+		glog.Fatalf("Error running daemon: %v", err)
+	}
 }
