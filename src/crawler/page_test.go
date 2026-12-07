@@ -1,0 +1,407 @@
+package crawler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/archive"
+	crawlerhttp "github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/http"
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/registry"
+)
+
+func testRegistry(t *testing.T, pageURL, profile, expectedName string, archiveMiscAssets bool) (*registry.Registry, registry.Page) {
+	t.Helper()
+	parsed, err := url.Parse(pageURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := registry.Page{
+		Key:               "test-page",
+		URL:               pageURL,
+		AccessProfile:     profile,
+		ArchiveMiscAssets: archiveMiscAssets,
+	}
+	definition := registry.Definition{
+		AllowedPageDomains:  []string{parsed.Hostname()},
+		AllowedAssetDomains: []string{parsed.Hostname()},
+		Pages:               []registry.Page{page},
+	}
+	var pageNames registry.PageNameMap
+	if expectedName != "" {
+		pageNames.Entries = []registry.PageNameEntry{{
+			URL:                     pageURL,
+			AccessProfile:           profile,
+			ExpectedControlPageName: expectedName,
+		}}
+	}
+	site, err := registry.New(definition, pageNames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return site, page
+}
+
+func readSnapshotMetadata(t *testing.T, root string) (string, archive.PageMetadata) {
+	t.Helper()
+	var metadataPath string
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && entry.Name() == "metadata.json" {
+			metadataPath = path
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadataPath == "" {
+		t.Fatal("metadata.json not found")
+	}
+	data, err := os.ReadFile(metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metadata archive.PageMetadata
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Dir(metadataPath), metadata
+}
+
+func TestRunPageArchivesControlAndVariantIdentities(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		observed    string
+		wantClass   string
+		wantMatched bool
+	}{
+		{"control", "Home", archive.IdentityControl, true},
+		{"variant", "HomeExperiment", archive.IdentityVariant, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rawHTML := []byte(fmt.Sprintf(`<html><head><page-meta data-internal-page-name="%s"></page-meta></head><body>page</body></html>`, test.observed))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write(rawHTML)
+			}))
+			defer server.Close()
+
+			site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+			archiveRoot := t.TempDir()
+			if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+				t.Fatal(err)
+			}
+
+			snapshotPath, metadata := readSnapshotMetadata(t, archiveRoot)
+			if !strings.Contains(snapshotPath, filepath.Join("pages", page.Key, page.AccessProfile, test.observed)) {
+				t.Fatalf("snapshot path = %q; does not include observed identity", snapshotPath)
+			}
+			archivedHTML, err := os.ReadFile(filepath.Join(snapshotPath, "page.html"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(archivedHTML) != string(rawHTML) {
+				t.Fatal("archived HTML differs from the fetched response")
+			}
+			if metadata.IdentityClassification != test.wantClass || metadata.ObservedInternalPageName != test.observed {
+				t.Fatalf("identity metadata = %#v; want class %q and name %q", metadata, test.wantClass, test.observed)
+			}
+			if metadata.IdentityMatchedExpected == nil || *metadata.IdentityMatchedExpected != test.wantMatched {
+				t.Fatalf("identity match = %v; want %t", metadata.IdentityMatchedExpected, test.wantMatched)
+			}
+			if metadata.RequestedURL != server.URL || metadata.FinalURL != server.URL {
+				t.Fatalf("requested/final URLs = %q/%q; want %q", metadata.RequestedURL, metadata.FinalURL, server.URL)
+			}
+		})
+	}
+}
+
+func TestRunPageArchivesMissingIdentityAsMisc(t *testing.T) {
+	rawHTML := []byte("<html><head><title>Legacy</title></head><body>legacy page</body></html>")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write(rawHTML)
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshotPath, metadata := readSnapshotMetadata(t, archiveRoot)
+	if !strings.Contains(snapshotPath, filepath.Join("pages", page.Key, page.AccessProfile, archive.IdentityMisc)) {
+		t.Fatalf("misc snapshot path = %q", snapshotPath)
+	}
+	if metadata.IdentityClassification != archive.IdentityMisc || metadata.ObservedInternalPageName != "" {
+		t.Fatalf("misc identity metadata = %#v", metadata)
+	}
+	if metadata.IdentityDiagnostic == "" {
+		t.Fatal("misc snapshot should retain the missing-identity diagnostic")
+	}
+}
+
+func TestRunPageCapturesBoundedMiscAssetsAndCSSImages(t *testing.T) {
+	requested := make(map[string]int)
+	assets := map[string]string{
+		"/app.js":          "application/javascript",
+		"/styles/main.css": "text/css",
+		"/images/one.png":  "image/png",
+		"/images/two.webp": "image/webp",
+		"/images/bg.jpg":   "image/jpeg",
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested[r.URL.Path]++
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/app.js"></script><link rel="stylesheet" href="/styles/main.css"></head><body><img srcset="/images/one.png 1x, /images/two.webp 2x"></body></html>`))
+			return
+		}
+		contentType, ok := assets[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		if r.URL.Path == "/styles/main.css" {
+			_, _ = w.Write([]byte(`body { background-image: url("../images/bg.jpg"); src: url("/font.woff2"); }`))
+			return
+		}
+		_, _ = w.Write([]byte("asset content: " + r.URL.Path))
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", true)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if metadata.MiscAssetCaptureStatus != "complete" || metadata.MiscAssetCaptureTruncated {
+		t.Fatalf("asset capture status = %q, truncated = %t", metadata.MiscAssetCaptureStatus, metadata.MiscAssetCaptureTruncated)
+	}
+	if len(metadata.MiscAssets) != 5 {
+		t.Fatalf("captured %d assets; want 5: %#v", len(metadata.MiscAssets), metadata.MiscAssets)
+	}
+	if requested["/font.woff2"] != 0 {
+		t.Fatal("non-image CSS url() reference was fetched")
+	}
+	for _, asset := range metadata.MiscAssets {
+		if asset.Status != "archived" || asset.SHA256 == "" || asset.ArchivePath == "" {
+			t.Errorf("asset metadata = %#v; want archived asset with digest and path", asset)
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(archiveRoot, filepath.FromSlash(asset.ArchivePath))); err != nil {
+			t.Errorf("archived asset %q is missing: %v", asset.URL, err)
+		}
+	}
+}
+
+func TestRunPageKeepsMiscSnapshotWhenAssetCaptureFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/broken.js"></script></head></html>`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", true)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatalf("RunPage() error = %v; want archived page despite asset failure", err)
+	}
+
+	snapshotPath, metadata := readSnapshotMetadata(t, archiveRoot)
+	if metadata.MiscAssetCaptureStatus != "failed" {
+		t.Fatalf("asset capture status = %q; want failed", metadata.MiscAssetCaptureStatus)
+	}
+	if len(metadata.MiscAssets) != 1 || metadata.MiscAssets[0].Status != "failed" {
+		t.Fatalf("asset failures = %#v; want one recorded failure", metadata.MiscAssets)
+	}
+	if _, err := os.Stat(filepath.Join(snapshotPath, "page.html")); err != nil {
+		t.Fatalf("misc page was not archived after asset failure: %v", err)
+	}
+}
+
+func TestRunPageCapsMiscAssetRequests(t *testing.T) {
+	var assetRequests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			var page strings.Builder
+			page.WriteString("<html><head></head><body>")
+			for index := 0; index <= maxMiscAssetsPerRun; index++ {
+				fmt.Fprintf(&page, `<img src="/image-%d.png">`, index)
+			}
+			page.WriteString("</body></html>")
+			_, _ = w.Write([]byte(page.String()))
+			return
+		}
+		assetRequests++
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("image"))
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", true)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if assetRequests != maxMiscAssetsPerRun {
+		t.Fatalf("asset requests = %d; want maximum %d", assetRequests, maxMiscAssetsPerRun)
+	}
+	if !metadata.MiscAssetCaptureTruncated || metadata.MiscAssetCaptureStatus != "partial" {
+		t.Fatalf("asset capture metadata = %#v; want truncated partial capture", metadata)
+	}
+}
+
+func TestRunPageDoesNotRequestMiscAssetsOutsideAllowlist(t *testing.T) {
+	destinationRequests := make(chan struct{}, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		destinationRequests <- struct{}{}
+		_, _ = w.Write([]byte("asset"))
+	}))
+	defer destination.Close()
+	destinationURL, err := url.Parse(destination.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disallowedURL := "http://localhost:" + destinationURL.Port() + "/asset.js"
+
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<html><head><script src="%s"></script></head></html>`, disallowedURL)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer source.Close()
+
+	site, page := testRegistry(t, source.URL, registry.Unauthenticated, "Home", true)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	select {
+	case <-destinationRequests:
+		t.Fatal("disallowed asset host received a request")
+	default:
+	}
+	if len(metadata.MiscAssets) != 1 || metadata.MiscAssets[0].Status != "rejected" {
+		t.Fatalf("disallowed asset metadata = %#v; want a recorded rejection", metadata.MiscAssets)
+	}
+}
+
+func TestRunPageDoesNotFollowDisallowedRedirect(t *testing.T) {
+	destinationHit := make(chan struct{}, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		destinationHit <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+
+	destinationURL, err := url.Parse(destination.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disallowedURL := "http://localhost:" + destinationURL.Port() + "/"
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, disallowedURL, http.StatusFound)
+	}))
+	defer source.Close()
+
+	site, page := testRegistry(t, source.URL, registry.Unauthenticated, "", false)
+	err = RunPage(context.Background(), site, page, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "outside the page-domain allowlist") {
+		t.Fatalf("RunPage() error = %v; want disallowed redirect error", err)
+	}
+	select {
+	case <-destinationHit:
+		t.Fatal("disallowed redirect destination received a request")
+	default:
+	}
+}
+
+func TestAuthenticatedPageUsesConfiguredCookieWithoutArchivingIt(t *testing.T) {
+	const secret = "test-cookie-value"
+	t.Setenv("ROBLOX_AUTH_COOKIE", secret)
+	rawHTML := []byte(`<html><head><page-meta data-internal-page-name="Home"></page-meta></head></html>`)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Cookie"); got != ".ROBLOSECURITY="+secret {
+			t.Errorf("Cookie header = %q", got)
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write(rawHTML)
+	}))
+	defer server.Close()
+	transport := crawlerhttp.Client().HTTPClient.Transport
+	crawlerhttp.Client().HTTPClient.Transport = server.Client().Transport
+	t.Cleanup(func() {
+		crawlerhttp.Client().HTTPClient.Transport = transport
+	})
+
+	site, page := testRegistry(t, server.URL, registry.Authenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if strings.Contains(metadata.RequestedURL, secret) || strings.Contains(metadata.FinalURL, secret) {
+		t.Fatal("page metadata contains authentication credentials")
+	}
+}
+
+func TestAuthenticatedPageRequiresCredential(t *testing.T) {
+	t.Setenv("ROBLOX_AUTH_COOKIE", "")
+	requested := false
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		requested = true
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Authenticated, "", false)
+	err := RunPage(context.Background(), site, page, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "ROBLOX_AUTH_COOKIE") {
+		t.Fatalf("RunPage() error = %v; want missing-credential error", err)
+	}
+	if requested {
+		t.Fatal("request was made without an authenticated credential")
+	}
+}
+
+func TestRunPageRejectsNon200WithoutArchiving(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err == nil {
+		t.Fatal("RunPage() error = nil; want status error")
+	}
+	if _, err := os.Stat(filepath.Join(archiveRoot, "pages")); !os.IsNotExist(err) {
+		t.Fatalf("page archive exists after HTTP 404: %v", err)
+	}
+}

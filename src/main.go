@@ -8,6 +8,7 @@ import (
 
 	"github.com/golang/glog"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/alerting"
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/crawler"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/daemon"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/flags"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/http"
@@ -36,6 +37,16 @@ func main() {
 		glog.Fatalf("Error loading page registry: %v", err)
 	}
 	glog.Infof("Loaded page registry: %d configured pages, %d enabled", len(pageRegistry.Pages()), len(pageRegistry.EnabledPages()))
+	if *flags.PageKey == "" || *flags.AccessProfile == "" {
+		glog.Fatalf("Both --page-key and --access-profile are required")
+	}
+	page, err := pageRegistry.FindPage(*flags.PageKey, *flags.AccessProfile)
+	if err != nil {
+		glog.Fatalf("Error selecting page: %v", err)
+	}
+	work := func(ctx context.Context) error {
+		return crawler.RunPage(ctx, pageRegistry, page, *flags.ArchiveRoot)
+	}
 
 	http.Setup()
 	alerting.Setup()
@@ -45,7 +56,7 @@ func main() {
 	defer stop()
 
 	if *flags.Pulse {
-		err := daemon.DoWork(ctx)
+		err := work(ctx)
 		if err != nil {
 			glog.Fatalf("Error during work: %v", err)
 		}
@@ -53,7 +64,7 @@ func main() {
 		return
 	}
 
-	if err := daemon.Run(ctx); err != nil {
+	if err := daemon.Run(ctx, work); err != nil {
 		glog.Fatalf("Error running daemon: %v", err)
 	}
 }

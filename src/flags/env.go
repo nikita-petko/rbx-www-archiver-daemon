@@ -4,6 +4,9 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("INTERVAL", Interval)
 	getEnvironmentVariableOrFlag("PAGE_REGISTRY_PATH", PageRegistryPath)
 	getEnvironmentVariableOrFlag("PAGE_NAME_MAP_PATH", PageNameMapPath)
+	getEnvironmentVariableOrFlag("PAGE_KEY", PageKey)
+	getEnvironmentVariableOrFlag("ACCESS_PROFILE", AccessProfile)
+	getEnvironmentVariableOrFlag("ARCHIVE_ROOT", ArchiveRoot)
 
 	getEnvironmentVariableOrFlag("ALERT_URL_BASE", AlertURLBase)
 	getEnvironmentVariableOrFlag("SEND_GRID_API_KEY", SendGridApiKey)

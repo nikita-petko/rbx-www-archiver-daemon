@@ -1,0 +1,596 @@
+package crawler
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	nethttp "net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/archive"
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/html"
+	crawlerhttp "github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/http"
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/registry"
+	gohtml "golang.org/x/net/html"
+)
+
+const maxPageResponseBytes = 10 << 20
+
+const (
+	maxMiscAssetResponseBytes = 10 << 20
+	maxMiscAssetRunBytes      = 50 << 20
+	maxMiscAssetsPerRun       = 100
+)
+
+var (
+	cssCommentPattern = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	cssURLPattern     = regexp.MustCompile(`(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)`)
+)
+
+func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string) error {
+	requestURL, err := site.PageURL(page)
+	if err != nil {
+		return fmt.Errorf("resolve page URL: %w", err)
+	}
+	parsedRequestURL, err := url.Parse(requestURL)
+	if err != nil {
+		return fmt.Errorf("parse page URL: %w", err)
+	}
+	if page.AccessProfile == registry.Authenticated && parsedRequestURL.Scheme != "https" {
+		return fmt.Errorf("authenticated page %q must use HTTPS", page.Key)
+	}
+	headers, err := requestHeaders(page)
+	if err != nil {
+		return err
+	}
+
+	response, err := crawlerhttp.DoWithRedirectPolicy(
+		ctx,
+		nethttp.MethodGet,
+		requestURL,
+		headers,
+		nil,
+		func(request *nethttp.Request) bool {
+			if page.AccessProfile == registry.Authenticated &&
+				(request.URL.Scheme != "https" || !strings.EqualFold(request.URL.Host, parsedRequestURL.Host)) {
+				return false
+			}
+			return site.AllowsPageURL(request.URL.String())
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("fetch page %q: %w", page.Key, err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode != nethttp.StatusOK {
+		if location := response.Header.Get("Location"); location != "" {
+			if response.Request != nil {
+				redirectURL, parseErr := response.Request.URL.Parse(location)
+				if parseErr == nil && !site.AllowsPageURL(redirectURL.String()) {
+					return fmt.Errorf("page %q redirected outside the page-domain allowlist", page.Key)
+				}
+			}
+		}
+		return fmt.Errorf("page %q returned HTTP status %d", page.Key, response.StatusCode)
+	}
+	contentType := response.Header.Get("Content-Type")
+	if contentType != "" && !strings.HasPrefix(strings.ToLower(contentType), "text/html") {
+		return fmt.Errorf("page %q returned non-HTML content type %q", page.Key, contentType)
+	}
+	if response.Request == nil || !site.AllowsPageURL(response.Request.URL.String()) {
+		return fmt.Errorf("page %q final URL is not in the page-domain allowlist", page.Key)
+	}
+
+	rawHTML, err := io.ReadAll(io.LimitReader(response.Body, maxPageResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("read page %q response: %w", page.Key, err)
+	}
+	if len(rawHTML) > maxPageResponseBytes {
+		return fmt.Errorf("page %q response exceeds %d bytes", page.Key, maxPageResponseBytes)
+	}
+
+	parsedHTML, err := html.Parse(rawHTML)
+	if err != nil {
+		return fmt.Errorf("parse page %q HTML: %w", page.Key, err)
+	}
+
+	observedName, identityDiagnostic := extractPageName(rawHTML)
+	expectedName, hasExpectedName := site.ExpectedControlPageName(page)
+	classification := archive.IdentityObserved
+	var identityMatched *bool
+	if identityDiagnostic != "" {
+		classification = archive.IdentityMisc
+	} else if hasExpectedName {
+		matched := observedName == expectedName
+		identityMatched = &matched
+		if matched {
+			classification = archive.IdentityControl
+		} else {
+			classification = archive.IdentityVariant
+		}
+	}
+
+	now := time.Now().UTC()
+	metadata := archive.PageMetadata{
+		CrawlID:                    now.Format("20060102T150405.000000000Z"),
+		CrawledAt:                  now,
+		RegistryKey:                page.Key,
+		AccessProfile:              page.AccessProfile,
+		RequestedURL:               requestURL,
+		FinalURL:                   response.Request.URL.String(),
+		ExpectedControlPageName:    expectedName,
+		ObservedInternalPageName:   observedName,
+		IdentityClassification:     classification,
+		IdentityMatchedExpected:    identityMatched,
+		IdentityDiagnostic:         identityDiagnostic,
+		ResponseStatus:             response.StatusCode,
+		ContentType:                contentType,
+		NormalizationPolicyVersion: "raw-v1",
+		MiscAssetCaptureEnabled:    page.ArchiveMiscAssets,
+		MiscAssetCaptureStatus:     "disabled",
+	}
+	if page.ArchiveMiscAssets && classification == archive.IdentityMisc {
+		assets, truncated := captureMiscAssets(ctx, site, page, response.Request.URL, headers, parsedHTML)
+		metadata.MiscAssets = assets
+		metadata.MiscAssetCaptureTruncated = truncated
+		metadata.MiscAssetCaptureStatus = miscAssetCaptureStatus(assets, truncated)
+	} else if page.ArchiveMiscAssets {
+		metadata.MiscAssetCaptureStatus = "not_applicable"
+	}
+	if _, err := archive.WritePage(archiveRoot, metadata, rawHTML, metadata.MiscAssets...); err != nil {
+		return fmt.Errorf("archive page %q: %w", page.Key, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+type assetReference struct {
+	rawURL  string
+	baseURL *url.URL
+	kind    string
+}
+
+func captureMiscAssets(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, document *gohtml.Node) ([]archive.MiscAsset, bool) {
+	queue, truncated := discoverMiscAssetReferences(document, pageURL)
+	queued := make(map[string]struct{}, len(queue))
+	for _, reference := range queue {
+		queued[assetReferenceKey(reference)] = struct{}{}
+	}
+
+	assets := make([]archive.MiscAsset, 0, len(queue))
+	seenURLs := make(map[string]struct{}, len(queue))
+	var capturedBytes int64
+
+	for index := 0; index < len(queue); index++ {
+		if len(assets) >= maxMiscAssetsPerRun || capturedBytes >= maxMiscAssetRunBytes {
+			truncated = true
+			break
+		}
+		reference := queue[index]
+		assetURL, err := resolveAssetURL(reference.baseURL, reference.rawURL, site)
+		if err != nil {
+			assets = append(assets, archive.MiscAsset{
+				URL: reference.rawURL, Kind: reference.kind, Status: "rejected",
+				Error: "asset URL is invalid or outside the asset-domain allowlist",
+			})
+			continue
+		}
+		if _, exists := seenURLs[assetURL]; exists {
+			continue
+		}
+		seenURLs[assetURL] = struct{}{}
+
+		if err := ctx.Err(); err != nil {
+			assets = append(assets, archive.MiscAsset{
+				URL: assetURL, Kind: reference.kind, Status: "skipped", Error: "crawl context canceled",
+			})
+			break
+		}
+		requestURL, _ := url.Parse(assetURL)
+		if page.AccessProfile == registry.Authenticated && requestURL.Scheme != "https" {
+			assets = append(assets, archive.MiscAsset{
+				URL: assetURL, Kind: reference.kind, Status: "rejected",
+				Error: "authenticated profile requires HTTPS assets",
+			})
+			continue
+		}
+		remainingBytes := maxMiscAssetRunBytes - capturedBytes
+		responseLimit := int64(maxMiscAssetResponseBytes)
+		if remainingBytes < responseLimit {
+			responseLimit = remainingBytes
+		}
+		headers := make(nethttp.Header)
+		if page.Locale != "" {
+			headers.Set("Accept-Language", page.Locale)
+		}
+		if page.AccessProfile == registry.Authenticated &&
+			requestURL.Scheme == "https" &&
+			strings.EqualFold(requestURL.Host, pageURL.Host) {
+			headers.Set("Cookie", pageHeaders.Get("Cookie"))
+		}
+
+		response, requestErr := crawlerhttp.DoWithRedirectPolicy(
+			ctx,
+			nethttp.MethodGet,
+			assetURL,
+			headers,
+			nil,
+			func(request *nethttp.Request) bool {
+				if page.AccessProfile == registry.Authenticated && request.URL.Scheme != "https" {
+					return false
+				}
+				if page.AccessProfile == registry.Authenticated &&
+					!strings.EqualFold(request.URL.Host, pageURL.Host) {
+					return false
+				}
+				return site.AllowsAssetURL(request.URL.String())
+			},
+		)
+		if requestErr != nil {
+			assets = append(assets, archive.MiscAsset{
+				URL: assetURL, Kind: reference.kind, Status: "failed", Error: "asset request failed",
+			})
+			continue
+		}
+
+		contentType := response.Header.Get("Content-Type")
+		if response.StatusCode != nethttp.StatusOK {
+			_ = response.Body.Close()
+			errorMessage := fmt.Sprintf("asset returned HTTP status %d", response.StatusCode)
+			if response.StatusCode >= 300 && response.StatusCode < 400 {
+				errorMessage = "asset redirect was blocked by the asset-domain policy"
+			}
+			assets = append(assets, archive.MiscAsset{
+				URL: assetURL, Kind: reference.kind, Status: "failed",
+				ContentType: contentType, Error: errorMessage,
+			})
+			continue
+		}
+		if response.Request == nil || !site.AllowsAssetURL(response.Request.URL.String()) {
+			_ = response.Body.Close()
+			assets = append(assets, archive.MiscAsset{
+				URL: assetURL, Kind: reference.kind, Status: "failed",
+				ContentType: contentType, Error: "asset final URL is outside the asset-domain allowlist",
+			})
+			continue
+		}
+
+		content, readErr := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
+		_ = response.Body.Close()
+		if readErr != nil {
+			assets = append(assets, archive.MiscAsset{
+				URL: assetURL, Kind: reference.kind, Status: "failed",
+				ContentType: contentType, Error: "asset response could not be read",
+			})
+			continue
+		}
+		if int64(len(content)) > responseLimit {
+			assets = append(assets, archive.MiscAsset{
+				URL: assetURL, Kind: reference.kind, Status: "failed",
+				ContentType: contentType, Error: "asset response exceeded the configured size limit",
+			})
+			continue
+		}
+
+		assets = append(assets, archive.MiscAsset{
+			URL: assetURL, Kind: reference.kind, Status: "archived",
+			ContentType: contentType, Content: content,
+		})
+		capturedBytes += int64(len(content))
+
+		if reference.kind == "stylesheet" && isCSSAsset(assetURL, contentType) {
+			cssURLs, cssTruncated := cssImageURLs(string(content))
+			if cssTruncated {
+				truncated = true
+			}
+			for _, cssURL := range cssURLs {
+				cssReference := assetReference{rawURL: cssURL, baseURL: response.Request.URL, kind: "image"}
+				key := assetReferenceKey(cssReference)
+				if _, exists := queued[key]; exists {
+					continue
+				}
+				if len(queue) >= maxMiscAssetsPerRun {
+					truncated = true
+					continue
+				}
+				queued[key] = struct{}{}
+				queue = append(queue, cssReference)
+			}
+		}
+	}
+	return assets, truncated
+}
+
+func discoverMiscAssetReferences(document *gohtml.Node, pageURL *url.URL) ([]assetReference, bool) {
+	var references []assetReference
+	seen := make(map[string]struct{})
+	truncated := false
+	var visit func(*gohtml.Node, bool)
+	add := func(rawURL, kind string) {
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL != "" {
+			key := kind + "\x00" + rawURL
+			if _, exists := seen[key]; exists {
+				return
+			}
+			if len(references) >= maxMiscAssetsPerRun {
+				truncated = true
+				return
+			}
+			seen[key] = struct{}{}
+			references = append(references, assetReference{rawURL: rawURL, baseURL: pageURL, kind: kind})
+		}
+	}
+	addSrcset := func(value, kind string) {
+		for _, rawURL := range parseSrcset(value) {
+			add(rawURL, kind)
+		}
+	}
+
+	visit = func(node *gohtml.Node, inPicture bool) {
+		isPicture := inPicture || (node.Type == gohtml.ElementNode && strings.EqualFold(node.Data, "picture"))
+		if node.Type == gohtml.ElementNode {
+			switch strings.ToLower(node.Data) {
+			case "script":
+				if source, ok := html.Attribute(node, "src"); ok {
+					add(source, "javascript")
+				}
+			case "link":
+				rel, _ := html.Attribute(node, "rel")
+				as, _ := html.Attribute(node, "as")
+				href, hasHref := html.Attribute(node, "href")
+				if hasHref && (hasRelToken(rel, "stylesheet") ||
+					(hasRelToken(rel, "preload") && (strings.EqualFold(as, "style") || strings.EqualFold(as, "script")))) {
+					kind := "stylesheet"
+					if strings.EqualFold(as, "script") {
+						kind = "javascript"
+					}
+					add(href, kind)
+				} else if hasHref && hasRelToken(rel, "preload") && strings.EqualFold(as, "image") {
+					add(href, "image")
+				}
+			case "img":
+				if source, ok := html.Attribute(node, "src"); ok {
+					add(source, "image")
+				}
+				if sourceSet, ok := html.Attribute(node, "srcset"); ok {
+					addSrcset(sourceSet, "image")
+				}
+			case "source":
+				sourceType, _ := html.Attribute(node, "type")
+				if isPicture || strings.HasPrefix(strings.ToLower(sourceType), "image/") {
+					if source, ok := html.Attribute(node, "src"); ok {
+						add(source, "image")
+					}
+					if sourceSet, ok := html.Attribute(node, "srcset"); ok {
+						addSrcset(sourceSet, "image")
+					}
+				}
+			}
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			visit(child, isPicture)
+		}
+	}
+	visit(document, false)
+	return references, truncated
+}
+
+func parseSrcset(value string) []string {
+	var urls []string
+	for index := 0; index < len(value); {
+		for index < len(value) && (value[index] == ',' || value[index] == ' ' || value[index] == '\t' || value[index] == '\n' || value[index] == '\r' || value[index] == '\f') {
+			index++
+		}
+		if index == len(value) {
+			break
+		}
+		start := index
+		for index < len(value) && value[index] != ' ' && value[index] != '\t' && value[index] != '\n' && value[index] != '\r' && value[index] != '\f' {
+			index++
+		}
+		candidate := value[start:index]
+		hasSeparator := strings.HasSuffix(candidate, ",")
+		candidate = strings.TrimRight(candidate, ",")
+		if candidate != "" && !strings.HasPrefix(strings.ToLower(candidate), "data:") {
+			urls = append(urls, candidate)
+			if len(urls) >= maxMiscAssetsPerRun {
+				break
+			}
+		}
+		if !hasSeparator {
+			for index < len(value) && value[index] != ',' {
+				index++
+			}
+			if index < len(value) {
+				index++
+			}
+		}
+	}
+	return urls
+}
+
+func cssImageURLs(content string) ([]string, bool) {
+	content = cssCommentPattern.ReplaceAllString(content, "")
+	matches := cssURLPattern.FindAllStringSubmatch(content, maxMiscAssetsPerRun+1)
+	truncated := len(matches) > maxMiscAssetsPerRun
+	if truncated {
+		matches = matches[:maxMiscAssetsPerRun]
+	}
+	var urls []string
+	for _, match := range matches {
+		rawURL := match[1]
+		if rawURL == "" {
+			rawURL = match[2]
+		}
+		if rawURL == "" {
+			rawURL = strings.TrimSpace(match[3])
+		}
+		if isImageAssetURL(rawURL) && !strings.HasPrefix(strings.ToLower(rawURL), "data:") {
+			urls = append(urls, rawURL)
+		}
+	}
+	return urls, truncated
+}
+
+func isImageAssetURL(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(parsed.Path)) {
+	case ".apng", ".avif", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".webp":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCSSAsset(rawURL, contentType string) bool {
+	if strings.Contains(strings.ToLower(contentType), "text/css") {
+		return true
+	}
+	parsed, err := url.Parse(rawURL)
+	return err == nil && strings.EqualFold(filepath.Ext(parsed.Path), ".css")
+}
+
+func hasRelToken(rel, token string) bool {
+	for _, value := range strings.Fields(rel) {
+		if strings.EqualFold(value, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAssetURL(baseURL *url.URL, rawURL string, site *registry.Registry) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", err
+	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("asset URL contains credentials")
+	}
+	if !parsed.IsAbs() {
+		parsed = baseURL.ResolveReference(parsed)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", fmt.Errorf("unsupported asset URL scheme")
+	}
+	parsed.Fragment = ""
+	if !site.AllowsAssetURL(parsed.String()) {
+		return "", fmt.Errorf("asset host is not allowed")
+	}
+	return parsed.String(), nil
+}
+
+func assetReferenceKey(reference assetReference) string {
+	return reference.baseURL.String() + "\x00" + reference.kind + "\x00" + reference.rawURL
+}
+
+func miscAssetCaptureStatus(assets []archive.MiscAsset, truncated bool) string {
+	archived := 0
+	for _, asset := range assets {
+		if asset.Status == "archived" {
+			archived++
+		} else {
+			truncated = true
+		}
+	}
+	if !truncated {
+		return "complete"
+	}
+	if archived == 0 {
+		return "failed"
+	}
+	return "partial"
+}
+
+func requestHeaders(page registry.Page) (nethttp.Header, error) {
+	headers := make(nethttp.Header)
+	if page.Locale != "" {
+		if strings.ContainsAny(page.Locale, "\r\n") {
+			return nil, fmt.Errorf("page %q has an invalid locale header value", page.Key)
+		}
+		headers.Set("Accept-Language", page.Locale)
+	}
+
+	if page.AccessProfile == registry.Authenticated {
+		cookie := os.Getenv("ROBLOX_AUTH_COOKIE")
+		if cookie == "" {
+			return nil, fmt.Errorf("authenticated page %q requires ROBLOX_AUTH_COOKIE from a secure secret source", page.Key)
+		}
+		if strings.ContainsAny(cookie, "\r\n;") {
+			return nil, fmt.Errorf("ROBLOX_AUTH_COOKIE contains invalid characters")
+		}
+		headers.Set("Cookie", ".ROBLOSECURITY="+cookie)
+	}
+	return headers, nil
+}
+
+func extractPageName(rawHTML []byte) (string, string) {
+	tokenizer := gohtml.NewTokenizer(bytes.NewReader(rawHTML))
+	inHead := false
+	var observed string
+	pageMetaCount := 0
+
+	for {
+		tokenType := tokenizer.Next()
+		switch tokenType {
+		case gohtml.StartTagToken, gohtml.SelfClosingTagToken:
+			tagName, _ := tokenizer.TagName()
+			switch strings.ToLower(string(tagName)) {
+			case "head":
+				inHead = true
+				continue
+			case "body":
+				inHead = false
+			}
+			if !inHead || !strings.EqualFold(string(tagName), "page-meta") {
+				continue
+			}
+
+			pageMetaCount++
+			name := ""
+			for {
+				key, value, more := tokenizer.TagAttr()
+				if strings.EqualFold(string(key), "data-internal-page-name") {
+					name = string(value)
+				}
+				if !more {
+					break
+				}
+			}
+			if pageMetaCount > 1 {
+				return "", "multiple page-meta elements in HTML head"
+			}
+			observed = strings.TrimSpace(name)
+			if observed == "" {
+				return "", "page-meta is missing a non-empty data-internal-page-name"
+			}
+		case gohtml.EndTagToken:
+			tagName, _ := tokenizer.TagName()
+			if strings.EqualFold(string(tagName), "head") {
+				inHead = false
+			}
+		case gohtml.ErrorToken:
+			if err := tokenizer.Err(); err != io.EOF {
+				return "", fmt.Sprintf("tokenize page identity: %v", err)
+			}
+			if pageMetaCount == 0 {
+				return "", "page-meta element was not found in HTML head"
+			}
+			return observed, ""
+		}
+	}
+}

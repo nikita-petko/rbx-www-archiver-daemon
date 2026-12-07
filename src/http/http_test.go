@@ -69,3 +69,34 @@ func TestDoHonorsRequestContext(t *testing.T) {
 		t.Fatal("Do() did not return after request context cancellation")
 	}
 }
+
+func TestDoWithRedirectPolicyDoesNotFollowRejectedRedirect(t *testing.T) {
+	destinationRequest := make(chan struct{}, 1)
+	destination := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		destinationRequest <- struct{}{}
+		w.WriteHeader(nethttp.StatusOK)
+	}))
+	defer destination.Close()
+
+	source := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		nethttp.Redirect(w, r, destination.URL, nethttp.StatusFound)
+	}))
+	defer source.Close()
+
+	allowedHost := strings.TrimPrefix(source.URL, "http://")
+	response, err := DoWithRedirectPolicy(context.Background(), nethttp.MethodGet, source.URL, nil, nil, func(request *nethttp.Request) bool {
+		return request.URL.Host == allowedHost
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != nethttp.StatusFound {
+		t.Fatalf("status = %d; want %d", response.StatusCode, nethttp.StatusFound)
+	}
+	select {
+	case <-destinationRequest:
+		t.Fatal("rejected redirect destination received a request")
+	default:
+	}
+}

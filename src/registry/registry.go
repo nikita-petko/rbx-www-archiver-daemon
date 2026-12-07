@@ -100,10 +100,11 @@ func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 		if !pageKeyPattern.MatchString(page.Key) {
 			return nil, fmt.Errorf("page %d has invalid key %q", i, page.Key)
 		}
-		if _, exists := pageKeys[page.Key]; exists {
-			return nil, fmt.Errorf("duplicate page key %q", page.Key)
+		pageKey := routeKey(page.Key, page.AccessProfile)
+		if _, exists := pageKeys[pageKey]; exists {
+			return nil, fmt.Errorf("duplicate page key %q for access profile %q", page.Key, page.AccessProfile)
 		}
-		pageKeys[page.Key] = struct{}{}
+		pageKeys[pageKey] = struct{}{}
 
 		if err := validateAccessProfile(page.AccessProfile); err != nil {
 			return nil, fmt.Errorf("page %q: %w", page.Key, err)
@@ -168,6 +169,22 @@ func (r *Registry) EnabledPages() []Page {
 		}
 	}
 	return pages
+}
+
+func (r *Registry) FindPage(key, accessProfile string) (Page, error) {
+	if err := validateAccessProfile(accessProfile); err != nil {
+		return Page{}, err
+	}
+	for _, page := range r.pages {
+		if page.Key != key || page.AccessProfile != accessProfile {
+			continue
+		}
+		if !page.IsEnabled() {
+			return Page{}, fmt.Errorf("page %q for access profile %q is disabled", key, accessProfile)
+		}
+		return copyPage(page), nil
+	}
+	return Page{}, fmt.Errorf("no configured page %q for access profile %q", key, accessProfile)
 }
 
 func copyPage(page Page) Page {

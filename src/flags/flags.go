@@ -21,6 +21,15 @@ var (
 	// PageNameMapPath is the path to expected page identities.
 	PageNameMapPath = flag.String("page-name-map", "config/path-page-names.json", "Path to the path-to-page-name map. (environment variable: PAGE_NAME_MAP_PATH)")
 
+	// PageKey selects one page from the registry.
+	PageKey = flag.String("page-key", "", "Registry key of the page to crawl. (environment variable: PAGE_KEY)")
+
+	// AccessProfile selects the configured access profile.
+	AccessProfile = flag.String("access-profile", "", "Access profile for the selected page. (environment variable: ACCESS_PROFILE)")
+
+	// ArchiveRoot is the directory where immutable page snapshots are written.
+	ArchiveRoot = flag.String("archive-root", "archive", "Path to the archive root. (environment variable: ARCHIVE_ROOT)")
+
 	//// Unique Flags
 
 	//// Alerting
@@ -57,6 +66,7 @@ var (
 const FlagsUsageString string = `
 	[-h|--help] [--interval[=5m]] [--pulse]
 	[--page-registry[=config/page-registry.json]] [--page-name-map[=config/path-page-names.json]]
+	[--page-key[=]] [--access-profile[=]] [--archive-root[=archive]]
 	[--cache-path[=]] [--clear-cache[=false]]
 	[--url[=]] [--asset-prefix-override[=]] [--build-id-override[=]] [--fetch-mode[=pages]]
 	[--sendgrid-api-key[=]] [--sendgrid-from[=]] [--sendgrid-from-email[=]] [--sendgrid-mailing-list[=]]

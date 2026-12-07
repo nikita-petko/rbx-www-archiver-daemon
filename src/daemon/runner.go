@@ -9,10 +9,15 @@ import (
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/flags"
 )
 
+type WorkFunc func(context.Context) error
+
 // Run repeatedly performs work until ctx is canceled.
-func Run(ctx context.Context) error {
+func Run(ctx context.Context, work WorkFunc) error {
 	if *flags.Interval <= 0 {
 		return fmt.Errorf("daemon interval must be greater than zero")
+	}
+	if work == nil {
+		return fmt.Errorf("daemon work function is required")
 	}
 
 	glog.Infof("Start work with %s interval.", *flags.Interval)
@@ -22,7 +27,7 @@ func Run(ctx context.Context) error {
 			return nil
 		}
 
-		err := DoWork(ctx)
+		err := work(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil

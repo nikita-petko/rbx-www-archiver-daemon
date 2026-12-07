@@ -113,6 +113,27 @@ go run -mod=vendor main.go \
   --page-name-map ../config/path-page-names.json
 ```
 
+The checked-in configuration files intentionally contain no page targets.
+Populate `config/page-registry.json` with the exact page and asset host
+allowlists, then add expected control-page identities to
+`config/path-page-names.json`. Each run requires a registry key and access
+profile:
+
+```sh
+go run -mod=vendor main.go \
+  --page-registry ../config/page-registry.json \
+  --page-name-map ../config/path-page-names.json \
+  --page-key home \
+  --access-profile unauthenticated \
+  --archive-root ../archive \
+  --pulse
+```
+
+For an explicitly authorized authenticated profile, provide the raw Roblox
+authentication cookie through `ROBLOX_AUTH_COOKIE` using a secure secret
+source. It is sent only over HTTPS and is not written to archive metadata or
+logs.
+
 ### Example: one-shot run
 
 ### Application flags and environment variables

@@ -150,6 +150,27 @@ func TestPageEnabledDefaultsToTrueAndCanBeDisabled(t *testing.T) {
 	}
 }
 
+func TestSamePageKeyCanUseSeparateAccessProfiles(t *testing.T) {
+	definition := Definition{
+		AllowedPageDomains:  []string{"www.roblox.com"},
+		AllowedAssetDomains: []string{"www.roblox.com"},
+		Pages: []Page{
+			{Key: "home", URL: "https://www.roblox.com/home", AccessProfile: Unauthenticated},
+			{Key: "home", URL: "https://www.roblox.com/home", AccessProfile: Authenticated},
+		},
+	}
+	got, err := New(definition, PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := got.FindPage("home", Unauthenticated); err != nil {
+		t.Fatalf("FindPage(unauthenticated) error = %v", err)
+	}
+	if _, err := got.FindPage("home", Authenticated); err != nil {
+		t.Fatalf("FindPage(authenticated) error = %v", err)
+	}
+}
+
 func TestLoadRejectsUnknownFields(t *testing.T) {
 	dir := t.TempDir()
 	registryPath := filepath.Join(dir, "pages.json")
