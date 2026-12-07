@@ -1,0 +1,341 @@
+package registry
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+)
+
+const (
+	Unauthenticated = "unauthenticated"
+	Authenticated   = "authenticated"
+)
+
+var pageKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+type Definition struct {
+	PageBaseURL         string   `json:"page_base_url,omitempty"`
+	AllowedPageDomains  []string `json:"allowed_page_domains"`
+	AllowedAssetDomains []string `json:"allowed_asset_domains"`
+	Pages               []Page   `json:"pages"`
+}
+
+type Page struct {
+	Key                     string `json:"key"`
+	URL                     string `json:"url"`
+	AccessProfile           string `json:"access_profile"`
+	ExpectedControlPageName string `json:"expected_control_page_name,omitempty"`
+	Locale                  string `json:"locale,omitempty"`
+	Enabled                 *bool  `json:"enabled,omitempty"`
+	ArchiveMiscAssets       bool   `json:"archive_misc_assets,omitempty"`
+	Note                    string `json:"note,omitempty"`
+}
+
+func (p Page) IsEnabled() bool {
+	return p.Enabled == nil || *p.Enabled
+}
+
+type PageNameMap struct {
+	Entries []PageNameEntry `json:"entries"`
+}
+
+type PageNameEntry struct {
+	URL                     string `json:"url"`
+	AccessProfile           string `json:"access_profile"`
+	ExpectedControlPageName string `json:"expected_control_page_name"`
+}
+
+type Registry struct {
+	pageBaseURL         *url.URL
+	pages               []Page
+	allowedPageDomains  map[string]struct{}
+	allowedAssetDomains map[string]struct{}
+	expectedPageNames   map[string]string
+}
+
+func Load(definitionPath, pageNameMapPath string) (*Registry, error) {
+	var definition Definition
+	if err := decodeFile(definitionPath, &definition); err != nil {
+		return nil, fmt.Errorf("load page registry: %w", err)
+	}
+
+	var pageNames PageNameMap
+	if err := decodeFile(pageNameMapPath, &pageNames); err != nil {
+		return nil, fmt.Errorf("load page-name map: %w", err)
+	}
+
+	return New(definition, pageNames)
+}
+
+func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
+	registry := &Registry{
+		pages:               append([]Page(nil), definition.Pages...),
+		allowedPageDomains:  make(map[string]struct{}, len(definition.AllowedPageDomains)),
+		allowedAssetDomains: make(map[string]struct{}, len(definition.AllowedAssetDomains)),
+		expectedPageNames:   make(map[string]string, len(pageNames.Entries)),
+	}
+
+	var err error
+	if registry.allowedPageDomains, err = parseDomains(definition.AllowedPageDomains); err != nil {
+		return nil, fmt.Errorf("invalid page-domain allowlist: %w", err)
+	}
+	if registry.allowedAssetDomains, err = parseDomains(definition.AllowedAssetDomains); err != nil {
+		return nil, fmt.Errorf("invalid asset-domain allowlist: %w", err)
+	}
+	if definition.PageBaseURL != "" {
+		registry.pageBaseURL, err = parseBaseURL(definition.PageBaseURL, registry.allowedPageDomains)
+		if err != nil {
+			return nil, fmt.Errorf("invalid page base URL: %w", err)
+		}
+	}
+
+	pagesByRoute := make(map[string]Page, len(definition.Pages))
+	pageKeys := make(map[string]struct{}, len(definition.Pages))
+	for i, page := range registry.pages {
+		if !pageKeyPattern.MatchString(page.Key) {
+			return nil, fmt.Errorf("page %d has invalid key %q", i, page.Key)
+		}
+		if _, exists := pageKeys[page.Key]; exists {
+			return nil, fmt.Errorf("duplicate page key %q", page.Key)
+		}
+		pageKeys[page.Key] = struct{}{}
+
+		if err := validateAccessProfile(page.AccessProfile); err != nil {
+			return nil, fmt.Errorf("page %q: %w", page.Key, err)
+		}
+		if err := validatePageURL(page.URL, registry.pageBaseURL, registry.allowedPageDomains); err != nil {
+			return nil, fmt.Errorf("page %q: %w", page.Key, err)
+		}
+		routeKey := routeKey(page.URL, page.AccessProfile)
+		if previous, exists := pagesByRoute[routeKey]; exists {
+			return nil, fmt.Errorf("pages %q and %q configure the same URL and access profile", previous.Key, page.Key)
+		}
+		pagesByRoute[routeKey] = page
+	}
+
+	for i, entry := range pageNames.Entries {
+		if err := validateAccessProfile(entry.AccessProfile); err != nil {
+			return nil, fmt.Errorf("page-name map entry %d: %w", i, err)
+		}
+		if strings.TrimSpace(entry.ExpectedControlPageName) == "" {
+			return nil, fmt.Errorf("page-name map entry %d has an empty expected control-page name", i)
+		}
+
+		key := routeKey(entry.URL, entry.AccessProfile)
+		page, exists := pagesByRoute[key]
+		if !exists {
+			return nil, fmt.Errorf("page-name map entry %d does not match a configured page URL and access profile", i)
+		}
+		if _, exists := registry.expectedPageNames[key]; exists {
+			return nil, fmt.Errorf("duplicate page-name map entry for %q and access profile %q", entry.URL, entry.AccessProfile)
+		}
+		if page.ExpectedControlPageName != "" && page.ExpectedControlPageName != entry.ExpectedControlPageName {
+			return nil, fmt.Errorf("page %q has conflicting expected control-page names %q and %q", page.Key, page.ExpectedControlPageName, entry.ExpectedControlPageName)
+		}
+		registry.expectedPageNames[key] = entry.ExpectedControlPageName
+	}
+
+	for _, page := range registry.pages {
+		if page.ExpectedControlPageName != "" {
+			key := routeKey(page.URL, page.AccessProfile)
+			if _, exists := registry.expectedPageNames[key]; !exists {
+				registry.expectedPageNames[key] = page.ExpectedControlPageName
+			}
+		}
+	}
+
+	return registry, nil
+}
+
+func (r *Registry) Pages() []Page {
+	pages := append([]Page(nil), r.pages...)
+	for i := range pages {
+		pages[i] = copyPage(pages[i])
+	}
+	return pages
+}
+
+func (r *Registry) EnabledPages() []Page {
+	var pages []Page
+	for _, page := range r.pages {
+		if page.IsEnabled() {
+			pages = append(pages, copyPage(page))
+		}
+	}
+	return pages
+}
+
+func copyPage(page Page) Page {
+	if page.Enabled != nil {
+		enabled := *page.Enabled
+		page.Enabled = &enabled
+	}
+	return page
+}
+
+func (r *Registry) ExpectedControlPageName(page Page) (string, bool) {
+	name, ok := r.expectedPageNames[routeKey(page.URL, page.AccessProfile)]
+	return name, ok
+}
+
+func (r *Registry) PageURL(page Page) (string, error) {
+	resolved, err := resolvePageURL(page.URL, r.pageBaseURL)
+	if err != nil {
+		return "", err
+	}
+	if !allowedURLHost(resolved.String(), r.allowedPageDomains) {
+		return "", fmt.Errorf("page URL host %q is not in the page-domain allowlist", resolved.Hostname())
+	}
+	return resolved.String(), nil
+}
+
+func (r *Registry) AllowsPageURL(rawURL string) bool {
+	return allowedURLHost(rawURL, r.allowedPageDomains)
+}
+
+func (r *Registry) AllowsAssetURL(rawURL string) bool {
+	return allowedURLHost(rawURL, r.allowedAssetDomains)
+}
+
+func decodeFile(path string, target any) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("multiple JSON values in %q", path)
+		}
+		return err
+	}
+
+	return nil
+}
+
+func parseDomains(domains []string) (map[string]struct{}, error) {
+	parsed := make(map[string]struct{}, len(domains))
+	for _, domain := range domains {
+		normalized, err := normalizeDomain(domain)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := parsed[normalized]; exists {
+			return nil, fmt.Errorf("duplicate domain %q", domain)
+		}
+		parsed[normalized] = struct{}{}
+	}
+	return parsed, nil
+}
+
+func normalizeDomain(domain string) (string, error) {
+	if domain == "" || strings.TrimSpace(domain) != domain || strings.ContainsAny(domain, "/*:@?#") {
+		return "", fmt.Errorf("invalid exact hostname %q", domain)
+	}
+
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+	if domain == "" {
+		return "", fmt.Errorf("invalid exact hostname")
+	}
+	if net.ParseIP(domain) != nil {
+		return domain, nil
+	}
+
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("invalid exact hostname %q", domain)
+		}
+		for _, character := range label {
+			if (character < 'a' || character > 'z') && (character < '0' || character > '9') && character != '-' {
+				return "", fmt.Errorf("invalid exact hostname %q", domain)
+			}
+		}
+	}
+	return domain, nil
+}
+
+func validateAccessProfile(profile string) error {
+	if profile != Unauthenticated && profile != Authenticated {
+		return fmt.Errorf("invalid access profile %q", profile)
+	}
+	return nil
+}
+
+func validatePageURL(rawURL string, baseURL *url.URL, allowedDomains map[string]struct{}) error {
+	parsed, err := resolvePageURL(rawURL, baseURL)
+	if err != nil {
+		return err
+	}
+	if !allowedURLHost(parsed.String(), allowedDomains) {
+		return fmt.Errorf("page URL host %q is not in the page-domain allowlist", parsed.Hostname())
+	}
+	return nil
+}
+
+func resolvePageURL(rawURL string, baseURL *url.URL) (*url.URL, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid page URL %q: %w", rawURL, err)
+	}
+	if parsed.User != nil || parsed.Fragment != "" {
+		return nil, fmt.Errorf("page URL %q must not contain credentials or a fragment", rawURL)
+	}
+	if parsed.IsAbs() {
+		if parsed.Hostname() == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+			return nil, fmt.Errorf("page URL %q must be an absolute HTTP(S) URL", rawURL)
+		}
+		return parsed, nil
+	}
+	if parsed.Scheme != "" || parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") || baseURL == nil {
+		return nil, fmt.Errorf("page route %q must be an absolute path and have a page base URL", rawURL)
+	}
+
+	return baseURL.ResolveReference(parsed), nil
+}
+
+func parseBaseURL(rawURL string, allowedDomains map[string]struct{}) (*url.URL, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if !parsed.IsAbs() || parsed.Hostname() == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return nil, fmt.Errorf("must be an absolute HTTP(S) origin")
+	}
+	if parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return nil, fmt.Errorf("must be an origin without credentials, path, query, or fragment")
+	}
+	if !allowedURLHost(rawURL, allowedDomains) {
+		return nil, fmt.Errorf("host %q is not in the page-domain allowlist", parsed.Hostname())
+	}
+	return parsed, nil
+}
+
+func allowedURLHost(rawURL string, allowedDomains map[string]struct{}) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !parsed.IsAbs() || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" {
+		return false
+	}
+	if parsed.Scheme != "https" && parsed.Scheme != "http" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	_, ok := allowedDomains[host]
+	return ok
+}
+
+func routeKey(rawURL, accessProfile string) string {
+	return rawURL + "\x00" + accessProfile
+}
