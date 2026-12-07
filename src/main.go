@@ -11,6 +11,7 @@ import (
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/daemon"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/flags"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/http"
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/registry"
 )
 
 var applicationName string
@@ -29,6 +30,12 @@ func main() {
 
 		return
 	}
+
+	pageRegistry, err := registry.Load(*flags.PageRegistryPath, *flags.PageNameMapPath)
+	if err != nil {
+		glog.Fatalf("Error loading page registry: %v", err)
+	}
+	glog.Infof("Loaded page registry: %d configured pages, %d enabled", len(pageRegistry.Pages()), len(pageRegistry.EnabledPages()))
 
 	http.Setup()
 	alerting.Setup()

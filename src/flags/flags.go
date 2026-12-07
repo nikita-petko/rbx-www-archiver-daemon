@@ -15,6 +15,12 @@ var (
 	// Pulse determines if the daemon should run once and exit.
 	Pulse = flag.Bool("pulse", false, "Run once and exit.")
 
+	// PageRegistryPath is the path to the checked-in page registry.
+	PageRegistryPath = flag.String("page-registry", "config/page-registry.json", "Path to the page registry. (environment variable: PAGE_REGISTRY_PATH)")
+
+	// PageNameMapPath is the path to expected page identities.
+	PageNameMapPath = flag.String("page-name-map", "config/path-page-names.json", "Path to the path-to-page-name map. (environment variable: PAGE_NAME_MAP_PATH)")
+
 	//// Unique Flags
 
 	//// Alerting
@@ -50,6 +56,7 @@ var (
 // FlagUsageString is the usage string printed a longside the help command.
 const FlagsUsageString string = `
 	[-h|--help] [--interval[=5m]] [--pulse]
+	[--page-registry[=config/page-registry.json]] [--page-name-map[=config/path-page-names.json]]
 	[--cache-path[=]] [--clear-cache[=false]]
 	[--url[=]] [--asset-prefix-override[=]] [--build-id-override[=]] [--fetch-mode[=pages]]
 	[--sendgrid-api-key[=]] [--sendgrid-from[=]] [--sendgrid-from-email[=]] [--sendgrid-mailing-list[=]]

@@ -104,6 +104,15 @@ cd src
 go run -mod=vendor main.go --help
 ```
 
+The page registry and path-to-page-name map are loaded at startup. From `src`,
+pass their repository-root paths explicitly when running the daemon:
+
+```sh
+go run -mod=vendor main.go \
+  --page-registry ../config/page-registry.json \
+  --page-name-map ../config/path-page-names.json
+```
+
 ### Example: one-shot run
 
 ### Application flags and environment variables
