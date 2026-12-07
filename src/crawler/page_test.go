@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/archive"
 	crawlerhttp "github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/http"
@@ -77,6 +79,40 @@ func readSnapshotMetadata(t *testing.T, root string) (string, archive.PageMetada
 		t.Fatal(err)
 	}
 	return filepath.Dir(metadataPath), metadata
+}
+
+func readSnapshotMetadataForCrawl(t *testing.T, root, crawlID string) archive.PageMetadata {
+	t.Helper()
+	var metadata archive.PageMetadata
+	found := false
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || entry.Name() != "metadata.json" {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var candidate archive.PageMetadata
+		if err := json.Unmarshal(data, &candidate); err != nil {
+			return err
+		}
+		if candidate.CrawlID == crawlID {
+			metadata = candidate
+			found = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Fatalf("metadata for crawl %q not found", crawlID)
+	}
+	return metadata
 }
 
 func TestRunPageArchivesControlAndVariantIdentities(t *testing.T) {
@@ -237,6 +273,79 @@ func TestRunPageKeepsMiscSnapshotWhenAssetCaptureFails(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(snapshotPath, "page.html")); err != nil {
 		t.Fatalf("misc page was not archived after asset failure: %v", err)
 	}
+}
+
+func TestRunPageTracksPageAndAssetChangesSeparately(t *testing.T) {
+	pageHTML := `<html><head><script src="/app.js"></script></head><body>first</body></html>`
+	scriptBody := "version one"
+	var contentMu sync.RWMutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		contentMu.RLock()
+		currentPageHTML, currentScriptBody := pageHTML, scriptBody
+		contentMu.RUnlock()
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(currentPageHTML))
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte(currentScriptBody))
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", true)
+	archiveRoot := t.TempDir()
+	run := func() archive.PageMetadata {
+		t.Helper()
+		if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+			t.Fatal(err)
+		}
+		state, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state == nil {
+			t.Fatal("successful crawl did not persist page state")
+		}
+		return readSnapshotMetadataForCrawl(t, archiveRoot, state.LastSuccessfulCrawlID)
+	}
+
+	first := run()
+	if first.ChangeSignals.BaselineAvailable {
+		t.Fatalf("first run unexpectedly had a baseline: %#v", first.ChangeSignals)
+	}
+	time.Sleep(time.Millisecond)
+	contentMu.Lock()
+	scriptBody = "version two"
+	contentMu.Unlock()
+	second := run()
+	if !second.ChangeSignals.BaselineAvailable ||
+		!isFalseChange(second.ChangeSignals.PageContentChanged) ||
+		!isFalseChange(second.ChangeSignals.IdentityChanged) ||
+		!isTrueChange(second.ChangeSignals.AssetSetChanged) ||
+		!isTrueChange(second.ChangeSignals.Changed) {
+		t.Fatalf("asset-only change signals = %#v", second.ChangeSignals)
+	}
+
+	time.Sleep(time.Millisecond)
+	contentMu.Lock()
+	pageHTML = `<html><head><script src="/app.js"></script></head><body>second</body></html>`
+	contentMu.Unlock()
+	third := run()
+	if !isTrueChange(third.ChangeSignals.PageContentChanged) ||
+		!isFalseChange(third.ChangeSignals.IdentityChanged) ||
+		!isFalseChange(third.ChangeSignals.AssetSetChanged) ||
+		!isTrueChange(third.ChangeSignals.Changed) {
+		t.Fatalf("page-only change signals = %#v", third.ChangeSignals)
+	}
+}
+
+func isTrueChange(value *bool) bool {
+	return value != nil && *value
+}
+
+func isFalseChange(value *bool) bool {
+	return value != nil && !*value
 }
 
 func TestRunPageCapsMiscAssetRequests(t *testing.T) {

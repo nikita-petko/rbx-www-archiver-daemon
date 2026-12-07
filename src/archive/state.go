@@ -1,0 +1,226 @@
+package archive
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+const pageStateSchemaVersion = 1
+
+type PageChangeSignals struct {
+	BaselineAvailable  bool   `json:"baseline_available"`
+	PreviousCrawlID    string `json:"previous_crawl_id,omitempty"`
+	PageContentChanged *bool  `json:"page_content_changed,omitempty"`
+	IdentityChanged    *bool  `json:"identity_changed,omitempty"`
+	AssetSetChanged    *bool  `json:"asset_set_changed,omitempty"`
+	Changed            *bool  `json:"changed,omitempty"`
+}
+
+type PageState struct {
+	SchemaVersion            int       `json:"schema_version"`
+	RegistryKey              string    `json:"registry_key"`
+	AccessProfile            string    `json:"access_profile"`
+	LastSuccessfulCrawlID    string    `json:"last_successful_crawl_id"`
+	LastSuccessfulAt         time.Time `json:"last_successful_at"`
+	CanonicalPageSHA256      string    `json:"canonical_page_sha256"`
+	IdentityClassification   string    `json:"identity_classification"`
+	ObservedInternalPageName string    `json:"observed_internal_page_name,omitempty"`
+	AssetSetSHA256           string    `json:"asset_set_sha256,omitempty"`
+	AssetSetCrawlID          string    `json:"asset_set_crawl_id,omitempty"`
+}
+
+type assetDigestInput struct {
+	URL    string `json:"url"`
+	Kind   string `json:"kind"`
+	SHA256 string `json:"sha256"`
+}
+
+func ReadPageState(root, registryKey, accessProfile string) (*PageState, error) {
+	if strings.TrimSpace(root) == "" || registryKey == "" || accessProfile == "" {
+		return nil, fmt.Errorf("archive root, registry key, and access profile are required")
+	}
+	path := pageStatePath(root, registryKey, accessProfile)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read page state: %w", err)
+	}
+
+	var state PageState
+	if err := decodeStrictJSON(data, &state); err != nil {
+		return nil, fmt.Errorf("decode page state: %w", err)
+	}
+	if state.SchemaVersion != pageStateSchemaVersion ||
+		state.RegistryKey != registryKey ||
+		state.AccessProfile != accessProfile ||
+		state.LastSuccessfulCrawlID == "" ||
+		state.CanonicalPageSHA256 == "" {
+		return nil, fmt.Errorf("page state at %q is invalid or incompatible", path)
+	}
+	return &state, nil
+}
+
+func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (PageChangeSignals, PageState) {
+	pageDigest := sha256.Sum256(rawHTML)
+	pageDigestHex := hex.EncodeToString(pageDigest[:])
+	current := PageState{
+		SchemaVersion:            pageStateSchemaVersion,
+		RegistryKey:              metadata.RegistryKey,
+		AccessProfile:            metadata.AccessProfile,
+		LastSuccessfulCrawlID:    metadata.CrawlID,
+		LastSuccessfulAt:         metadata.CrawledAt,
+		CanonicalPageSHA256:      pageDigestHex,
+		IdentityClassification:   metadata.IdentityClassification,
+		ObservedInternalPageName: metadata.ObservedInternalPageName,
+	}
+
+	signals := PageChangeSignals{}
+	if previous != nil {
+		signals.BaselineAvailable = true
+		signals.PreviousCrawlID = previous.LastSuccessfulCrawlID
+
+		contentChanged := previous.CanonicalPageSHA256 != pageDigestHex
+		identityChanged := previous.IdentityClassification != metadata.IdentityClassification ||
+			previous.ObservedInternalPageName != metadata.ObservedInternalPageName
+		signals.PageContentChanged = boolPointer(contentChanged)
+		signals.IdentityChanged = boolPointer(identityChanged)
+		knownChanged := contentChanged || identityChanged
+		assetComparisonExpected := previous.AssetSetSHA256 != "" ||
+			(metadata.IdentityClassification == IdentityMisc && metadata.MiscAssetCaptureEnabled)
+		assetComparisonAvailable := !assetComparisonExpected
+
+		if previous.AssetSetSHA256 != "" {
+			currentAssetDigest, comparable := miscAssetSetDigest(metadata)
+			if comparable {
+				assetSetChanged := previous.AssetSetSHA256 != currentAssetDigest
+				signals.AssetSetChanged = boolPointer(assetSetChanged)
+				knownChanged = knownChanged || assetSetChanged
+				assetComparisonAvailable = true
+			}
+		}
+		if knownChanged {
+			signals.Changed = boolPointer(true)
+		} else if assetComparisonAvailable {
+			signals.Changed = boolPointer(false)
+		}
+
+		current.AssetSetSHA256 = previous.AssetSetSHA256
+		current.AssetSetCrawlID = previous.AssetSetCrawlID
+	}
+	if assetDigest, comparable := miscAssetSetDigest(metadata); comparable {
+		current.AssetSetSHA256 = assetDigest
+		current.AssetSetCrawlID = metadata.CrawlID
+	}
+	return signals, current
+}
+
+func WritePageState(root string, state PageState) error {
+	if strings.TrimSpace(root) == "" || state.RegistryKey == "" || state.AccessProfile == "" {
+		return fmt.Errorf("archive root, registry key, and access profile are required")
+	}
+	if state.LastSuccessfulCrawlID == "" || state.CanonicalPageSHA256 == "" {
+		return fmt.Errorf("page state requires a successful crawl ID and page digest")
+	}
+	state.SchemaVersion = pageStateSchemaVersion
+	path := pageStatePath(root, state.RegistryKey, state.AccessProfile)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("create page state directory: %w", err)
+	}
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode page state: %w", err)
+	}
+	data = append(data, '\n')
+
+	file, err := os.CreateTemp(dir, ".page-state-")
+	if err != nil {
+		return fmt.Errorf("stage page state: %w", err)
+	}
+	tempPath := file.Name()
+	defer os.Remove(tempPath)
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("write page state: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("sync page state: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close page state: %w", err)
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		return fmt.Errorf("publish page state: %w", err)
+	}
+	return nil
+}
+
+func pageStatePath(root, registryKey, accessProfile string) string {
+	return filepath.Join(root, "state", "pages", safeSegment(registryKey), safeSegment(accessProfile)+".json")
+}
+
+func miscAssetSetDigest(metadata PageMetadata) (string, bool) {
+	if metadata.IdentityClassification != IdentityMisc ||
+		!metadata.MiscAssetCaptureEnabled ||
+		metadata.MiscAssetCaptureStatus != "complete" {
+		return "", false
+	}
+	assets := make([]assetDigestInput, 0, len(metadata.MiscAssets))
+	for _, asset := range metadata.MiscAssets {
+		if asset.Status != "archived" {
+			return "", false
+		}
+		digest := asset.SHA256
+		if digest == "" {
+			assetDigest := sha256.Sum256(asset.Content)
+			digest = hex.EncodeToString(assetDigest[:])
+		}
+		assets = append(assets, assetDigestInput{URL: asset.URL, Kind: asset.Kind, SHA256: digest})
+	}
+	sort.Slice(assets, func(left, right int) bool {
+		if assets[left].URL != assets[right].URL {
+			return assets[left].URL < assets[right].URL
+		}
+		if assets[left].Kind != assets[right].Kind {
+			return assets[left].Kind < assets[right].Kind
+		}
+		return assets[left].SHA256 < assets[right].SHA256
+	})
+	encoded, err := json.Marshal(assets)
+	if err != nil {
+		return "", false
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:]), true
+}
+
+func boolPointer(value bool) *bool {
+	return &value
+}
+
+func decodeStrictJSON(data []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err == nil {
+		return fmt.Errorf("multiple JSON values")
+	} else if err != io.EOF {
+		return err
+	}
+	return nil
+}

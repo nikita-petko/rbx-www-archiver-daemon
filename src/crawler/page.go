@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/archive"
@@ -31,9 +32,17 @@ const (
 var (
 	cssCommentPattern = regexp.MustCompile(`(?s)/\*.*?\*/`)
 	cssURLPattern     = regexp.MustCompile(`(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)`)
+	pageRunLocks      sync.Map
 )
 
 func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string) error {
+	unlock := lockPageRun(page)
+	defer unlock()
+
+	previousState, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+	if err != nil {
+		return fmt.Errorf("load previous page state: %w", err)
+	}
 	requestURL, err := site.PageURL(page)
 	if err != nil {
 		return fmt.Errorf("resolve page URL: %w", err)
@@ -144,14 +153,27 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 	} else if page.ArchiveMiscAssets {
 		metadata.MiscAssetCaptureStatus = "not_applicable"
 	}
+	changeSignals, nextState := archive.ComparePage(previousState, metadata, rawHTML)
+	metadata.ChangeSignals = changeSignals
 	if _, err := archive.WritePage(archiveRoot, metadata, rawHTML, metadata.MiscAssets...); err != nil {
 		return fmt.Errorf("archive page %q: %w", page.Key, err)
+	}
+	if err := archive.WritePageState(archiveRoot, nextState); err != nil {
+		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+func lockPageRun(page registry.Page) func() {
+	key := page.Key + "\x00" + page.AccessProfile
+	lock, _ := pageRunLocks.LoadOrStore(key, &sync.Mutex{})
+	mutex := lock.(*sync.Mutex)
+	mutex.Lock()
+	return mutex.Unlock
 }
 
 type assetReference struct {

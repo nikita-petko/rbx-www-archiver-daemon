@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const pageMetadataSchemaVersion = 1
+const pageMetadataSchemaVersion = 2
 
 const (
 	IdentityControl  = "control"
@@ -22,27 +22,28 @@ const (
 )
 
 type PageMetadata struct {
-	SchemaVersion              int         `json:"schema_version"`
-	CrawlID                    string      `json:"crawl_id"`
-	CrawledAt                  time.Time   `json:"crawled_at"`
-	RegistryKey                string      `json:"registry_key"`
-	AccessProfile              string      `json:"access_profile"`
-	RequestedURL               string      `json:"requested_url"`
-	FinalURL                   string      `json:"final_url"`
-	ExpectedControlPageName    string      `json:"expected_control_page_name,omitempty"`
-	ObservedInternalPageName   string      `json:"observed_internal_page_name,omitempty"`
-	IdentityClassification     string      `json:"identity_classification"`
-	IdentityMatchedExpected    *bool       `json:"identity_matched_expected,omitempty"`
-	IdentityDiagnostic         string      `json:"identity_diagnostic,omitempty"`
-	ResponseStatus             int         `json:"response_status"`
-	ContentType                string      `json:"content_type,omitempty"`
-	MiscAssetCaptureEnabled    bool        `json:"misc_asset_capture_enabled"`
-	MiscAssetCaptureStatus     string      `json:"misc_asset_capture_status"`
-	MiscAssetCaptureTruncated  bool        `json:"misc_asset_capture_truncated,omitempty"`
-	MiscAssets                 []MiscAsset `json:"misc_assets,omitempty"`
-	RawHTMLSHA256              string      `json:"raw_html_sha256"`
-	CanonicalPageSHA256        string      `json:"canonical_page_sha256"`
-	NormalizationPolicyVersion string      `json:"normalization_policy_version"`
+	SchemaVersion              int               `json:"schema_version"`
+	CrawlID                    string            `json:"crawl_id"`
+	CrawledAt                  time.Time         `json:"crawled_at"`
+	RegistryKey                string            `json:"registry_key"`
+	AccessProfile              string            `json:"access_profile"`
+	RequestedURL               string            `json:"requested_url"`
+	FinalURL                   string            `json:"final_url"`
+	ExpectedControlPageName    string            `json:"expected_control_page_name,omitempty"`
+	ObservedInternalPageName   string            `json:"observed_internal_page_name,omitempty"`
+	IdentityClassification     string            `json:"identity_classification"`
+	IdentityMatchedExpected    *bool             `json:"identity_matched_expected,omitempty"`
+	IdentityDiagnostic         string            `json:"identity_diagnostic,omitempty"`
+	ResponseStatus             int               `json:"response_status"`
+	ContentType                string            `json:"content_type,omitempty"`
+	MiscAssetCaptureEnabled    bool              `json:"misc_asset_capture_enabled"`
+	MiscAssetCaptureStatus     string            `json:"misc_asset_capture_status"`
+	MiscAssetCaptureTruncated  bool              `json:"misc_asset_capture_truncated,omitempty"`
+	MiscAssets                 []MiscAsset       `json:"misc_assets,omitempty"`
+	ChangeSignals              PageChangeSignals `json:"change_signals"`
+	RawHTMLSHA256              string            `json:"raw_html_sha256"`
+	CanonicalPageSHA256        string            `json:"canonical_page_sha256"`
+	NormalizationPolicyVersion string            `json:"normalization_policy_version"`
 }
 
 type MiscAsset struct {
