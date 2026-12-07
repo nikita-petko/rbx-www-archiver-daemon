@@ -1,0 +1,131 @@
+# rbx-www-archiver-daemon
+
+[![Go Build](https://github.com/nikita-petko/rbx-www-archiver-daemon/actions/workflows/build.yml/badge.svg)](https://github.com/nikita-petko/rbx-www-archiver-daemon/actions/workflows/build.yml)
+[![Go Test](https://github.com/nikita-petko/rbx-www-archiver-daemon/actions/workflows/test.yml/badge.svg)](https://github.com/nikita-petko/rbx-www-archiver-daemon/actions/workflows/test.yml)
+[![Build Docker Image](https://github.com/nikita-petko/rbx-www-archiver-daemon/actions/workflows/build-docker.yml/badge.svg)](https://github.com/nikita-petko/rbx-www-archiver-daemon/actions/workflows/build-docker.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+
+## Brief description
+
+## Detailed description
+
+## Pipeline
+
+## Features
+
+### Application features
+
+### Repository features
+
+- **Vendored Go modules** for reproducible builds using the checked-in
+  dependency tree.
+- **Cross-compilation Makefile targets** — debug and release builds for Linux,
+  macOS, and Windows across `x86`, `x64`, `arm`, and `arm64`.
+- **Docker image build** — builds a Linux x64 release binary and removes the
+  source tree from the final image.
+- **GitHub Actions**:
+  - [`build.yml`](.github/workflows/build.yml) runs `go mod tidy`, refreshes the
+    vendor tree, runs `go vet`, builds a release binary, and creates a GitHub
+    Release on pushes to `master`.
+  - [`build-docker.yml`](.github/workflows/build-docker.yml) builds and pushes a
+    Docker image on pushes to `master` and supports manual dispatch.
+- **Apache License 2.0**.
+
+## Requirements
+
+- [Go 1.25+](https://go.dev/dl/) (see `src/go.mod`)
+- [GNU Make](https://www.gnu.org/software/make/)
+- A POSIX-compatible shell for Make recipes
+- Docker (optional, for building or running a container image)
+
+## Building
+
+1. Clone the repository:
+
+   ```sh
+   git clone git@github.com:nikita-petko/rbx-www-archiver-daemon.git
+   cd rbx-www-archiver-daemon
+   ```
+
+2. Build a debug binary:
+
+   ```sh
+   make build-debug
+   ```
+
+   For a release build, use `make build-release`. The build targets use the
+   checked-in vendor tree and do not update dependencies. Run `make vendor`
+   explicitly after changing Go dependencies. Override the target platform with
+   `GOOS` and `GOARCH`, for example:
+
+   ```sh
+   make build-release GOOS=linux GOARCH=amd64
+   ```
+
+   Useful Make targets:
+
+   | Target | Description |
+   | --- | --- |
+   | `build-debug` | Debug build for the detected host OS and architecture |
+   | `build-release` | Release build with stripped symbols |
+   | `build-debug-<arch>` / `build-release-<arch>` | Build one of `x86`, `x64`, `arm`, or `arm64` |
+   | `build-debug-all` / `build-release-all` | Build all supported architectures |
+   | `build-docker` | Build a Docker image; CI also pushes the image |
+   | `fmt` | Format Go source files |
+   | `test` | Run `go vet` and race-enabled unit tests |
+   | `vendor` | Run `go mod tidy` and update `src/vendor/` |
+
+   Build outputs are placed under `bin/<debug|release>/<os>/<arch>/`.
+
+### Building with Docker
+
+```sh
+make build-docker IMAGE_NAME=mfdlabs/rbx-www-archiver-daemon
+```
+
+Or build and run the image directly:
+
+```sh
+docker build -t rbx-www-archiver-daemon -f Dockerfile .
+docker run --rm \
+  rbx-www-archiver-daemon --pulse
+```
+
+The Docker image contains a release executable and expects its runtime
+configuration to be supplied through flags or environment variables.
+
+## Usage
+
+Run `bin/debug/<os>/<arch>/rbx-www-archiver-daemon --help` for the generated
+flag help, or run from source:
+
+```sh
+cd src
+go run -mod=vendor main.go --help
+```
+
+### Example: one-shot run
+
+### Application flags and environment variables
+
+### Cache layout
+
+## Project layout
+
+## License
+
+```txt
+Copyright 2023 Nikita Petko <petko@vmminfra.net>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+```
