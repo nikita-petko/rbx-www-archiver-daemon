@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const pageMetadataSchemaVersion = 2
+const pageMetadataSchemaVersion = 3
 
 const (
 	IdentityControl  = "control"
@@ -40,10 +40,21 @@ type PageMetadata struct {
 	MiscAssetCaptureStatus     string            `json:"misc_asset_capture_status"`
 	MiscAssetCaptureTruncated  bool              `json:"misc_asset_capture_truncated,omitempty"`
 	MiscAssets                 []MiscAsset       `json:"misc_assets,omitempty"`
+	BundleDiscoveryStatus      string            `json:"bundle_discovery_status"`
+	BundleDiscoveryTruncated   bool              `json:"bundle_discovery_truncated,omitempty"`
+	BundleReferences           []BundleReference `json:"bundle_references,omitempty"`
 	ChangeSignals              PageChangeSignals `json:"change_signals"`
 	RawHTMLSHA256              string            `json:"raw_html_sha256"`
 	CanonicalPageSHA256        string            `json:"canonical_page_sha256"`
 	NormalizationPolicyVersion string            `json:"normalization_policy_version"`
+}
+
+type BundleReference struct {
+	URL          string   `json:"url"`
+	Names        []string `json:"bundle_names,omitempty"`
+	Sources      []string `json:"bundle_sources,omitempty"`
+	PolicyStatus string   `json:"policy_status"`
+	PolicyError  string   `json:"policy_error,omitempty"`
 }
 
 type MiscAsset struct {

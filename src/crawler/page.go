@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/archive"
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/bundle"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/html"
 	crawlerhttp "github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/http"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/registry"
@@ -24,9 +25,10 @@ import (
 const maxPageResponseBytes = 10 << 20
 
 const (
-	maxMiscAssetResponseBytes = 10 << 20
-	maxMiscAssetRunBytes      = 50 << 20
-	maxMiscAssetsPerRun       = 100
+	maxMiscAssetResponseBytes  = 10 << 20
+	maxMiscAssetRunBytes       = 50 << 20
+	maxMiscAssetsPerRun        = 100
+	maxBundleReferencesPerPage = 100
 )
 
 var (
@@ -111,6 +113,7 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 	}
 
 	observedName, identityDiagnostic := extractPageName(rawHTML)
+	bundleReferences, bundleDiscoveryTruncated := discoverBundleReferences(site, response.Request.URL, parsedHTML)
 	expectedName, hasExpectedName := site.ExpectedControlPageName(page)
 	classification := archive.IdentityObserved
 	var identityMatched *bool
@@ -144,6 +147,12 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 		NormalizationPolicyVersion: "raw-v1",
 		MiscAssetCaptureEnabled:    page.ArchiveMiscAssets,
 		MiscAssetCaptureStatus:     "disabled",
+		BundleDiscoveryStatus:      "complete",
+		BundleDiscoveryTruncated:   bundleDiscoveryTruncated,
+		BundleReferences:           bundleReferences,
+	}
+	if bundleDiscoveryTruncated {
+		metadata.BundleDiscoveryStatus = "truncated"
 	}
 	if page.ArchiveMiscAssets && classification == archive.IdentityMisc {
 		assets, truncated := captureMiscAssets(ctx, site, page, response.Request.URL, headers, parsedHTML)
@@ -166,6 +175,78 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 	}
 
 	return nil
+}
+
+func discoverBundleReferences(site *registry.Registry, pageURL *url.URL, document *gohtml.Node) ([]archive.BundleReference, bool) {
+	discovered, truncated := bundle.Discover(document, maxBundleReferencesPerPage)
+	references := make([]archive.BundleReference, 0, len(discovered))
+	byURL := make(map[string]int, len(discovered))
+	for _, reference := range discovered {
+		resolvedURL, err := normalizeBundleURL(pageURL, reference.URL)
+		if err != nil {
+			references = append(references, archive.BundleReference{
+				URL: reference.URL, Names: reference.Names, Sources: reference.Sources,
+				PolicyStatus: "rejected", PolicyError: "invalid or unsupported bundle URL",
+			})
+			continue
+		}
+		if !site.AllowsAssetURL(resolvedURL) {
+			references = append(references, archive.BundleReference{
+				URL: resolvedURL, Names: reference.Names, Sources: reference.Sources,
+				PolicyStatus: "rejected", PolicyError: "bundle host is outside the asset-domain allowlist",
+			})
+			continue
+		}
+		if index, exists := byURL[resolvedURL]; exists {
+			references[index].Names = mergeStrings(references[index].Names, reference.Names)
+			references[index].Sources = mergeStrings(references[index].Sources, reference.Sources)
+			continue
+		}
+		byURL[resolvedURL] = len(references)
+		references = append(references, archive.BundleReference{
+			URL: resolvedURL, Names: reference.Names, Sources: reference.Sources,
+			PolicyStatus: "allowed",
+		})
+	}
+	return references, truncated
+}
+
+func normalizeBundleURL(baseURL *url.URL, rawURL string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", err
+	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("bundle URL must not contain credentials")
+	}
+	if !parsed.IsAbs() {
+		parsed = baseURL.ResolveReference(parsed)
+	}
+	if parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("bundle URL must use HTTP or HTTPS")
+	}
+	parsed.Fragment = ""
+	return parsed.String(), nil
+}
+
+func mergeStrings(existing, added []string) []string {
+	merged := append([]string(nil), existing...)
+	for _, value := range added {
+		if value == "" {
+			continue
+		}
+		found := false
+		for _, current := range merged {
+			if current == value {
+				found = true
+				break
+			}
+		}
+		if !found {
+			merged = append(merged, value)
+		}
+	}
+	return merged
 }
 
 func lockPageRun(page registry.Page) func() {

@@ -189,6 +189,57 @@ func TestRunPageArchivesMissingIdentityAsMisc(t *testing.T) {
 	}
 }
 
+func TestRunPageRecordsAllowlistedBundleReferencesWithoutFetching(t *testing.T) {
+	bundleRequests := make(chan struct{}, 1)
+	var offsiteURL string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			bundleRequests <- struct{}{}
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<html><head>
+			<script src="/app.js" data-bundlename="HomeBundle" data-bundle-source="home"></script>
+			<script src="/app.js" data-bundlename="NavigationBundle" data-bundle-source="navigation"></script>
+			<script src="%s"></script>
+		</head></html>`, offsiteURL)
+	}))
+	defer server.Close()
+
+	offsite := httptest.NewServer(http.NotFoundHandler())
+	defer offsite.Close()
+	offsiteAddress, err := url.Parse(offsite.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offsiteURL = "http://localhost:" + offsiteAddress.Port() + "/external.js"
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if metadata.BundleDiscoveryStatus != "complete" || len(metadata.BundleReferences) != 2 {
+		t.Fatalf("bundle discovery metadata = %#v", metadata)
+	}
+	if metadata.BundleReferences[0].PolicyStatus != "allowed" ||
+		strings.Join(metadata.BundleReferences[0].Names, ",") != "HomeBundle,NavigationBundle" ||
+		strings.Join(metadata.BundleReferences[0].Sources, ",") != "home,navigation" {
+		t.Fatalf("merged bundle reference = %#v", metadata.BundleReferences[0])
+	}
+	if metadata.BundleReferences[1].PolicyStatus != "rejected" {
+		t.Fatalf("offsite bundle policy status = %#v; want rejected", metadata.BundleReferences[1])
+	}
+	select {
+	case <-bundleRequests:
+		t.Fatal("bundle request was issued during discovery-only phase")
+	default:
+	}
+}
+
 func TestRunPageCapturesBoundedMiscAssetsAndCSSImages(t *testing.T) {
 	requested := make(map[string]int)
 	assets := map[string]string{
