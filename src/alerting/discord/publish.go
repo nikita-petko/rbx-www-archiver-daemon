@@ -4,20 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"strings"
 
-	"github.com/golang/glog"
 	"github.com/hashicorp/go-retryablehttp"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/flags"
 )
 
-// PublishEmbed publishes an embed to the configured
-// WebHook. If color is 0x0, it will default to
-// 0x3498db.
-func PublishEmbed(ctx context.Context, title, description string, color int) {
+// PublishEmbed publishes an embed to the configured webhook. If color is 0,
+// it defaults to 0x3498db.
+func PublishEmbed(ctx context.Context, title, description string, color int) error {
 	if gDiscordHttpClient == nil {
-		return // not configured
+		return nil
 	}
 
 	if color == 0 {
@@ -42,25 +43,40 @@ func PublishEmbed(ctx context.Context, title, description string, color int) {
 
 	marshalledData, err := json.Marshal(data)
 	if err != nil {
-		panic(fmt.Sprintf("Error while marshalling request: %v", err))
+		return fmt.Errorf("marshal Discord alert: %w", err)
 	}
 
 	request, err := retryablehttp.NewRequestWithContext(ctx, "POST", *flags.DiscordWebHookUri, bytes.NewBuffer(marshalledData))
-	request.Header.Set("Content-Type", "application/json; charset=UTF-8")
-
 	if err != nil {
-		panic(fmt.Sprintf("Error while creating request: %v", err))
+		return fmt.Errorf("create Discord alert request: %w", err)
 	}
+	request.Header.Set("Content-Type", "application/json; charset=UTF-8")
 
 	response, err := gDiscordHttpClient.Do(request)
 	if err != nil {
-		glog.Errorf("Error while sending request: %v", err)
-		return
+		return fmt.Errorf("send Discord alert: %s", redactWebhookURL(err.Error()))
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, 4096))
+		if readErr != nil {
+			return errors.Join(
+				fmt.Errorf("Discord alert returned HTTP status %d", response.StatusCode),
+				fmt.Errorf("read Discord error response: %w", readErr),
+			)
+		}
+		return fmt.Errorf("Discord alert returned HTTP status %d: %s", response.StatusCode, redactWebhookURL(string(responseBody)))
 	}
 
-	if response.StatusCode != 204 {
-		respBytes, _ := io.ReadAll(response.Body)
+	return nil
+}
 
-		glog.Errorf("Error when sending Discord embed: %s", string(respBytes))
+func redactWebhookURL(value string) string {
+	webhookURL := *flags.DiscordWebHookUri
+	if webhookURL == "" {
+		return value
 	}
+
+	return strings.ReplaceAll(value, webhookURL, "[redacted]")
 }

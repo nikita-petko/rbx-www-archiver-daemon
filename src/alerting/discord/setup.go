@@ -4,7 +4,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/golang/glog"
 	"github.com/hashicorp/go-retryablehttp"
 )
 
@@ -21,6 +20,5 @@ func SetupDiscordClient() {
 		gDiscordHttpClient.HTTPClient.Timeout = 15 * time.Second
 		gDiscordHttpClient.Logger = nil
 
-		glog.Info("Discord WebHook setup complete!")
 	})
 }

@@ -2,6 +2,7 @@ package alerting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/alerting/discord"
@@ -9,13 +10,15 @@ import (
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/alerting/sns"
 )
 
-// Alert alerts to any of the 3 different alerting methods.
-func Alert(ctx context.Context, title, description string) {
+// Alert sends a notification through all configured alerting methods.
+func Alert(ctx context.Context, title, description string) error {
 	if !gAlertingEnabled {
-		return
+		return nil
 	}
 
-	sns.PublishToSnsTopic(ctx, fmt.Sprintf("%s\n\n%s", title, description))
-	sg.SendMail(ctx, title, description)
-	discord.PublishEmbed(ctx, title, description, 0x0)
+	return errors.Join(
+		sns.PublishToSnsTopic(ctx, fmt.Sprintf("%s\n\n%s", title, description)),
+		sg.SendMail(ctx, title, description),
+		discord.PublishEmbed(ctx, title, description, 0x0),
+	)
 }

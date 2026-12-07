@@ -2,15 +2,15 @@ package sg
 
 import (
 	"context"
+	"fmt"
 
-	"github.com/golang/glog"
 	"github.com/sendgrid/sendgrid-go/helpers/mail"
 )
 
 // SendMail sends an email to the configured mailing list.
-func SendMail(ctx context.Context, subject string, body string) {
+func SendMail(ctx context.Context, subject string, body string) error {
 	if gSendGridClient == nil {
-		return
+		return nil
 	}
 
 	message := mail.NewV3Mail()
@@ -29,14 +29,14 @@ func SendMail(ctx context.Context, subject string, body string) {
 	client := *gSendGridClient
 	response, err := client.SendWithContext(ctx, message)
 	if err != nil {
-		if response != nil {
-			// If it's an access denied error, then just skip it
-			if response.StatusCode == 401 || response.StatusCode > 500 {
-				return
-			}
-		}
-
-		// Some other error, needs to be reported!
-		glog.Errorf("Error sending email: %v", err)
+		return fmt.Errorf("send SendGrid alert: %w", err)
 	}
+	if response == nil {
+		return fmt.Errorf("send SendGrid alert: empty response")
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("SendGrid alert returned HTTP status %d", response.StatusCode)
+	}
+
+	return nil
 }

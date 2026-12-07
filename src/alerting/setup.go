@@ -68,7 +68,7 @@ func Setup() {
 
 		discord.SetupDiscordClient()
 
-		glog.Infof("Setup Discord webhook alerting with url: %s", *flags.DiscordWebHookUri)
+		glog.Info("Setup Discord webhook alerting")
 
 		gAlertingEnabled = true
 	}
