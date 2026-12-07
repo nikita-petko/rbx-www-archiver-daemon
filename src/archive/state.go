@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const pageStateSchemaVersion = 1
+const pageStateSchemaVersion = 2
 
 type PageChangeSignals struct {
 	BaselineAvailable  bool   `json:"baseline_available"`
@@ -61,11 +61,17 @@ func ReadPageState(root, registryKey, accessProfile string) (*PageState, error) 
 	if err := decodeStrictJSON(data, &state); err != nil {
 		return nil, fmt.Errorf("decode page state: %w", err)
 	}
-	if state.SchemaVersion != pageStateSchemaVersion ||
-		state.RegistryKey != registryKey ||
+	if state.RegistryKey != registryKey ||
 		state.AccessProfile != accessProfile ||
 		state.LastSuccessfulCrawlID == "" ||
 		state.CanonicalPageSHA256 == "" {
+		return nil, fmt.Errorf("page state at %q is invalid or incompatible", path)
+	}
+	if state.SchemaVersion == 1 {
+		state.AssetSetSHA256 = ""
+		state.AssetSetCrawlID = ""
+		state.SchemaVersion = pageStateSchemaVersion
+	} else if state.SchemaVersion != pageStateSchemaVersion {
 		return nil, fmt.Errorf("page state at %q is invalid or incompatible", path)
 	}
 	return &state, nil
@@ -96,12 +102,12 @@ func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (Pa
 		signals.PageContentChanged = boolPointer(contentChanged)
 		signals.IdentityChanged = boolPointer(identityChanged)
 		knownChanged := contentChanged || identityChanged
-		assetComparisonExpected := previous.AssetSetSHA256 != "" ||
+		assetComparisonExpected := previous.AssetSetSHA256 != "" || metadata.BundleCaptureStatus != "" ||
 			(metadata.IdentityClassification == IdentityMisc && metadata.MiscAssetCaptureEnabled)
 		assetComparisonAvailable := !assetComparisonExpected
 
 		if previous.AssetSetSHA256 != "" {
-			currentAssetDigest, comparable := miscAssetSetDigest(metadata)
+			currentAssetDigest, comparable := relevantAssetSetDigest(metadata)
 			if comparable {
 				assetSetChanged := previous.AssetSetSHA256 != currentAssetDigest
 				signals.AssetSetChanged = boolPointer(assetSetChanged)
@@ -118,7 +124,7 @@ func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (Pa
 		current.AssetSetSHA256 = previous.AssetSetSHA256
 		current.AssetSetCrawlID = previous.AssetSetCrawlID
 	}
-	if assetDigest, comparable := miscAssetSetDigest(metadata); comparable {
+	if assetDigest, comparable := relevantAssetSetDigest(metadata); comparable {
 		current.AssetSetSHA256 = assetDigest
 		current.AssetSetCrawlID = metadata.CrawlID
 	}
@@ -171,23 +177,37 @@ func pageStatePath(root, registryKey, accessProfile string) string {
 	return filepath.Join(root, "state", "pages", safeSegment(registryKey), safeSegment(accessProfile)+".json")
 }
 
-func miscAssetSetDigest(metadata PageMetadata) (string, bool) {
-	if metadata.IdentityClassification != IdentityMisc ||
-		!metadata.MiscAssetCaptureEnabled ||
-		metadata.MiscAssetCaptureStatus != "complete" {
+func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
+	if metadata.BundleCaptureStatus != "complete" {
 		return "", false
 	}
-	assets := make([]assetDigestInput, 0, len(metadata.MiscAssets))
-	for _, asset := range metadata.MiscAssets {
-		if asset.Status != "archived" {
+	assets := make([]assetDigestInput, 0, len(metadata.Bundles)+len(metadata.MiscAssets))
+	for _, bundle := range metadata.Bundles {
+		if bundle.FetchStatus != "archived" {
 			return "", false
 		}
-		digest := asset.SHA256
+		digest := bundle.SHA256
 		if digest == "" {
-			assetDigest := sha256.Sum256(asset.Content)
-			digest = hex.EncodeToString(assetDigest[:])
+			bundleDigest := sha256.Sum256(bundle.Content)
+			digest = hex.EncodeToString(bundleDigest[:])
 		}
-		assets = append(assets, assetDigestInput{URL: asset.URL, Kind: asset.Kind, SHA256: digest})
+		assets = append(assets, assetDigestInput{URL: bundle.URL, Kind: "javascript-bundle", SHA256: digest})
+	}
+	if metadata.IdentityClassification == IdentityMisc && metadata.MiscAssetCaptureEnabled {
+		if metadata.MiscAssetCaptureStatus != "complete" {
+			return "", false
+		}
+		for _, asset := range metadata.MiscAssets {
+			if asset.Status != "archived" {
+				return "", false
+			}
+			digest := asset.SHA256
+			if digest == "" {
+				assetDigest := sha256.Sum256(asset.Content)
+				digest = hex.EncodeToString(assetDigest[:])
+			}
+			assets = append(assets, assetDigestInput{URL: asset.URL, Kind: asset.Kind, SHA256: digest})
+		}
 	}
 	sort.Slice(assets, func(left, right int) bool {
 		if assets[left].URL != assets[right].URL {

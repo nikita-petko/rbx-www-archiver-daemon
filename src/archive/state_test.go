@@ -14,6 +14,10 @@ func TestPageStatePersistsAndComparesChangesSeparately(t *testing.T) {
 		IdentityClassification:  IdentityMisc,
 		MiscAssetCaptureEnabled: true,
 		MiscAssetCaptureStatus:  "complete",
+		BundleCaptureStatus:     "complete",
+		Bundles: []BundleMetadata{{
+			URL: "https://www.roblox.com/app.js", FetchStatus: "archived", SHA256: "bundle-v1",
+		}},
 		MiscAssets: []MiscAsset{{
 			URL: "https://www.roblox.com/app.js", Kind: "javascript", Status: "archived", SHA256: "asset-v1",
 		}},

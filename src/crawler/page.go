@@ -25,9 +25,9 @@ import (
 const maxPageResponseBytes = 10 << 20
 
 const (
-	maxMiscAssetResponseBytes  = 10 << 20
-	maxMiscAssetRunBytes       = 50 << 20
-	maxMiscAssetsPerRun        = 100
+	maxAssetResponseBytes      = 10 << 20
+	maxAssetRunBytes           = 50 << 20
+	maxAssetsPerRun            = 100
 	maxBundleReferencesPerPage = 100
 )
 
@@ -150,12 +150,20 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 		BundleDiscoveryStatus:      "complete",
 		BundleDiscoveryTruncated:   bundleDiscoveryTruncated,
 		BundleReferences:           bundleReferences,
+		BundleCaptureStatus:        "pending",
 	}
 	if bundleDiscoveryTruncated {
 		metadata.BundleDiscoveryStatus = "truncated"
 	}
+
+	budget := newAssetCaptureBudget()
+	bundles, bundleCaptureTruncated := captureBundles(ctx, site, page, response.Request.URL, headers, bundleReferences, budget)
+	bundles, bundleArchiveErr := archive.WriteBundles(archiveRoot, page.Key, page.AccessProfile, metadata.CrawlID, bundles)
+	metadata.Bundles = bundles
+	metadata.BundleCaptureTruncated = bundleCaptureTruncated || bundleDiscoveryTruncated
+	metadata.BundleCaptureStatus = bundleCaptureStatus(bundles, metadata.BundleCaptureTruncated)
 	if page.ArchiveMiscAssets && classification == archive.IdentityMisc {
-		assets, truncated := captureMiscAssets(ctx, site, page, response.Request.URL, headers, parsedHTML)
+		assets, truncated := captureMiscAssets(ctx, site, page, response.Request.URL, headers, parsedHTML, budget)
 		metadata.MiscAssets = assets
 		metadata.MiscAssetCaptureTruncated = truncated
 		metadata.MiscAssetCaptureStatus = miscAssetCaptureStatus(assets, truncated)
@@ -167,11 +175,18 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 	if _, err := archive.WritePage(archiveRoot, metadata, rawHTML, metadata.MiscAssets...); err != nil {
 		return fmt.Errorf("archive page %q: %w", page.Key, err)
 	}
-	if err := archive.WritePageState(archiveRoot, nextState); err != nil {
-		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
-	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if bundleArchiveErr != nil {
+		return fmt.Errorf("page archived, but bundle archival failed; last-success state not advanced: %w", bundleArchiveErr)
+	}
+	if metadata.BundleCaptureStatus != "complete" ||
+		(page.ArchiveMiscAssets && classification == archive.IdentityMisc && metadata.MiscAssetCaptureStatus != "complete") {
+		return fmt.Errorf("page archived with incomplete asset capture; last-success state not advanced")
+	}
+	if err := archive.WritePageState(archiveRoot, nextState); err != nil {
+		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
 	}
 
 	return nil
@@ -249,6 +264,214 @@ func mergeStrings(existing, added []string) []string {
 	return merged
 }
 
+type assetCaptureBudget struct {
+	requests   int
+	totalBytes int64
+	fetched    map[string]fetchedResource
+}
+
+type fetchedResource struct {
+	Status       string
+	ResponseURL  string
+	ContentType  string
+	ResponseCode int
+	ETag         string
+	LastModified string
+	Content      []byte
+	Error        string
+}
+
+func newAssetCaptureBudget() *assetCaptureBudget {
+	return &assetCaptureBudget{fetched: make(map[string]fetchedResource)}
+}
+
+func captureBundles(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, references []archive.BundleReference, budget *assetCaptureBudget) ([]archive.BundleMetadata, bool) {
+	bundles := make([]archive.BundleMetadata, 0, len(references))
+	truncated := false
+	for _, reference := range references {
+		bundle := archive.BundleMetadata{
+			BundleNames:     append([]string(nil), reference.Names...),
+			BundleSources:   append([]string(nil), reference.Sources...),
+			URL:             reference.URL,
+			FetchStatus:     "failed",
+			SourceMapStatus: "not_scanned",
+			ReferringPages:  []string{page.Key + "/" + page.AccessProfile},
+		}
+		if len(reference.Names) > 0 {
+			bundle.BundleName = reference.Names[0]
+		}
+		if reference.PolicyStatus != "allowed" {
+			bundle.FetchStatus = "rejected"
+			bundle.FetchError = reference.PolicyError
+			bundles = append(bundles, bundle)
+			continue
+		}
+		parsedURL, err := url.Parse(reference.URL)
+		if err != nil {
+			bundle.FetchError = "bundle URL is invalid"
+			bundles = append(bundles, bundle)
+			continue
+		}
+		if page.AccessProfile == registry.Authenticated && parsedURL.Scheme != "https" {
+			bundle.FetchStatus = "rejected"
+			bundle.FetchError = "authenticated profile requires HTTPS bundles"
+			bundles = append(bundles, bundle)
+			continue
+		}
+
+		resource, exists := budget.fetched[reference.URL]
+		if !exists {
+			resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, reference.URL, budget)
+		}
+		if resource.Status == "archived" && strings.Contains(strings.ToLower(resource.ContentType), "text/html") {
+			resource.Status = "failed"
+			resource.Error = "bundle response was HTML, not JavaScript"
+			resource.Content = nil
+			budget.fetched[reference.URL] = resource
+		}
+		bundle.ResponseURL = resource.ResponseURL
+		bundle.ContentType = resource.ContentType
+		bundle.ResponseStatus = resource.ResponseCode
+		bundle.ETag = resource.ETag
+		bundle.LastModified = resource.LastModified
+		bundle.FetchStatus = resource.Status
+		bundle.FetchError = resource.Error
+		if resource.Status == "archived" {
+			bundle.Content = resource.Content
+		}
+		if resource.Status == "skipped" {
+			truncated = true
+		}
+		bundles = append(bundles, bundle)
+	}
+	return bundles, truncated
+}
+
+func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, assetURL string, budget *assetCaptureBudget) fetchedResource {
+	if cached, exists := budget.fetched[assetURL]; exists {
+		return cached
+	}
+	if budget.requests >= maxAssetsPerRun || budget.totalBytes >= maxAssetRunBytes {
+		resource := fetchedResource{Status: "skipped", Error: "per-run asset request or byte limit reached"}
+		budget.fetched[assetURL] = resource
+		return resource
+	}
+	parsedURL, err := url.Parse(assetURL)
+	if err != nil || !site.AllowsAssetURL(assetURL) {
+		return fetchedResource{Status: "rejected", Error: "asset URL is invalid or outside the asset-domain allowlist"}
+	}
+	if page.AccessProfile == registry.Authenticated && parsedURL.Scheme != "https" {
+		return fetchedResource{Status: "rejected", Error: "authenticated profile requires HTTPS assets"}
+	}
+
+	budget.requests++
+	remainingBytes := maxAssetRunBytes - budget.totalBytes
+	responseLimit := int64(maxAssetResponseBytes)
+	if remainingBytes < responseLimit {
+		responseLimit = remainingBytes
+	}
+	headers := make(nethttp.Header)
+	if page.Locale != "" {
+		headers.Set("Accept-Language", page.Locale)
+	}
+	if page.AccessProfile == registry.Authenticated &&
+		parsedURL.Scheme == "https" &&
+		strings.EqualFold(parsedURL.Host, pageURL.Host) {
+		headers.Set("Cookie", pageHeaders.Get("Cookie"))
+	}
+
+	response, requestErr := crawlerhttp.DoWithRedirectPolicy(
+		ctx,
+		nethttp.MethodGet,
+		assetURL,
+		headers,
+		nil,
+		func(request *nethttp.Request) bool {
+			if page.AccessProfile == registry.Authenticated &&
+				(request.URL.Scheme != "https" || !strings.EqualFold(request.URL.Host, pageURL.Host)) {
+				return false
+			}
+			return site.AllowsAssetURL(request.URL.String())
+		},
+	)
+	if requestErr != nil {
+		resource := fetchedResource{Status: "failed", Error: "asset request failed"}
+		budget.fetched[assetURL] = resource
+		return resource
+	}
+	defer response.Body.Close()
+
+	resource := fetchedResource{
+		ResponseCode: response.StatusCode,
+		ContentType:  response.Header.Get("Content-Type"),
+		ETag:         response.Header.Get("ETag"),
+		LastModified: response.Header.Get("Last-Modified"),
+	}
+	if response.Request != nil {
+		resource.ResponseURL = response.Request.URL.String()
+	}
+	if response.StatusCode != nethttp.StatusOK {
+		resource.Status = "failed"
+		resource.Error = fmt.Sprintf("asset returned HTTP status %d", response.StatusCode)
+		if response.StatusCode >= 300 && response.StatusCode < 400 {
+			resource.Error = "asset redirect was blocked by the asset-domain policy"
+		}
+		budget.fetched[assetURL] = resource
+		return resource
+	}
+	if response.Request == nil || !site.AllowsAssetURL(response.Request.URL.String()) {
+		resource.Status = "failed"
+		resource.Error = "asset final URL is outside the asset-domain allowlist"
+		budget.fetched[assetURL] = resource
+		return resource
+	}
+
+	content, readErr := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
+	budget.totalBytes += int64(len(content))
+	if readErr != nil {
+		resource.Status = "failed"
+		resource.Error = "asset response could not be read"
+		budget.fetched[assetURL] = resource
+		return resource
+	}
+	if int64(len(content)) > responseLimit {
+		resource.Status = "failed"
+		resource.Error = "asset response exceeded the configured size limit"
+		budget.fetched[assetURL] = resource
+		return resource
+	}
+
+	resource.Status = "archived"
+	resource.Content = content
+	budget.fetched[assetURL] = resource
+	return resource
+}
+
+func miscAssetFromResource(assetURL, kind string, resource fetchedResource) archive.MiscAsset {
+	return archive.MiscAsset{
+		URL: assetURL, Kind: kind, Status: resource.Status,
+		ContentType: resource.ContentType, Content: resource.Content, Error: resource.Error,
+	}
+}
+
+func bundleCaptureStatus(bundles []archive.BundleMetadata, truncated bool) string {
+	archived := 0
+	for _, bundle := range bundles {
+		if bundle.FetchStatus == "archived" {
+			archived++
+		} else {
+			truncated = true
+		}
+	}
+	if !truncated {
+		return "complete"
+	}
+	if archived == 0 {
+		return "failed"
+	}
+	return "partial"
+}
+
 func lockPageRun(page registry.Page) func() {
 	key := page.Key + "\x00" + page.AccessProfile
 	lock, _ := pageRunLocks.LoadOrStore(key, &sync.Mutex{})
@@ -263,7 +486,7 @@ type assetReference struct {
 	kind    string
 }
 
-func captureMiscAssets(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, document *gohtml.Node) ([]archive.MiscAsset, bool) {
+func captureMiscAssets(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, document *gohtml.Node, budget *assetCaptureBudget) ([]archive.MiscAsset, bool) {
 	queue, truncated := discoverMiscAssetReferences(document, pageURL)
 	queued := make(map[string]struct{}, len(queue))
 	for _, reference := range queue {
@@ -272,13 +495,7 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 
 	assets := make([]archive.MiscAsset, 0, len(queue))
 	seenURLs := make(map[string]struct{}, len(queue))
-	var capturedBytes int64
-
 	for index := 0; index < len(queue); index++ {
-		if len(assets) >= maxMiscAssetsPerRun || capturedBytes >= maxMiscAssetRunBytes {
-			truncated = true
-			break
-		}
 		reference := queue[index]
 		assetURL, err := resolveAssetURL(reference.baseURL, reference.rawURL, site)
 		if err != nil {
@@ -299,110 +516,36 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 			})
 			break
 		}
-		requestURL, _ := url.Parse(assetURL)
-		if page.AccessProfile == registry.Authenticated && requestURL.Scheme != "https" {
-			assets = append(assets, archive.MiscAsset{
-				URL: assetURL, Kind: reference.kind, Status: "rejected",
-				Error: "authenticated profile requires HTTPS assets",
-			})
-			continue
-		}
-		remainingBytes := maxMiscAssetRunBytes - capturedBytes
-		responseLimit := int64(maxMiscAssetResponseBytes)
-		if remainingBytes < responseLimit {
-			responseLimit = remainingBytes
-		}
-		headers := make(nethttp.Header)
-		if page.Locale != "" {
-			headers.Set("Accept-Language", page.Locale)
-		}
-		if page.AccessProfile == registry.Authenticated &&
-			requestURL.Scheme == "https" &&
-			strings.EqualFold(requestURL.Host, pageURL.Host) {
-			headers.Set("Cookie", pageHeaders.Get("Cookie"))
-		}
-
-		response, requestErr := crawlerhttp.DoWithRedirectPolicy(
-			ctx,
-			nethttp.MethodGet,
-			assetURL,
-			headers,
-			nil,
-			func(request *nethttp.Request) bool {
-				if page.AccessProfile == registry.Authenticated && request.URL.Scheme != "https" {
-					return false
-				}
-				if page.AccessProfile == registry.Authenticated &&
-					!strings.EqualFold(request.URL.Host, pageURL.Host) {
-					return false
-				}
-				return site.AllowsAssetURL(request.URL.String())
-			},
-		)
-		if requestErr != nil {
-			assets = append(assets, archive.MiscAsset{
-				URL: assetURL, Kind: reference.kind, Status: "failed", Error: "asset request failed",
-			})
-			continue
-		}
-
-		contentType := response.Header.Get("Content-Type")
-		if response.StatusCode != nethttp.StatusOK {
-			_ = response.Body.Close()
-			errorMessage := fmt.Sprintf("asset returned HTTP status %d", response.StatusCode)
-			if response.StatusCode >= 300 && response.StatusCode < 400 {
-				errorMessage = "asset redirect was blocked by the asset-domain policy"
+		resource, exists := budget.fetched[assetURL]
+		if !exists {
+			if budget.requests >= maxAssetsPerRun || budget.totalBytes >= maxAssetRunBytes {
+				truncated = true
+				assets = append(assets, archive.MiscAsset{
+					URL: assetURL, Kind: reference.kind, Status: "skipped",
+					Error: "per-run asset request or byte limit reached",
+				})
+				break
 			}
-			assets = append(assets, archive.MiscAsset{
-				URL: assetURL, Kind: reference.kind, Status: "failed",
-				ContentType: contentType, Error: errorMessage,
-			})
-			continue
+			resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, assetURL, budget)
 		}
-		if response.Request == nil || !site.AllowsAssetURL(response.Request.URL.String()) {
-			_ = response.Body.Close()
-			assets = append(assets, archive.MiscAsset{
-				URL: assetURL, Kind: reference.kind, Status: "failed",
-				ContentType: contentType, Error: "asset final URL is outside the asset-domain allowlist",
-			})
-			continue
+		assets = append(assets, miscAssetFromResource(assetURL, reference.kind, resource))
+		if resource.Status == "skipped" {
+			truncated = true
 		}
 
-		content, readErr := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
-		_ = response.Body.Close()
-		if readErr != nil {
-			assets = append(assets, archive.MiscAsset{
-				URL: assetURL, Kind: reference.kind, Status: "failed",
-				ContentType: contentType, Error: "asset response could not be read",
-			})
-			continue
-		}
-		if int64(len(content)) > responseLimit {
-			assets = append(assets, archive.MiscAsset{
-				URL: assetURL, Kind: reference.kind, Status: "failed",
-				ContentType: contentType, Error: "asset response exceeded the configured size limit",
-			})
-			continue
-		}
-
-		assets = append(assets, archive.MiscAsset{
-			URL: assetURL, Kind: reference.kind, Status: "archived",
-			ContentType: contentType, Content: content,
-		})
-		capturedBytes += int64(len(content))
-
-		if reference.kind == "stylesheet" && isCSSAsset(assetURL, contentType) {
-			cssURLs, cssTruncated := cssImageURLs(string(content))
+		if resource.Status == "archived" && reference.kind == "stylesheet" && isCSSAsset(assetURL, resource.ContentType) {
+			cssURLs, cssTruncated := cssImageURLs(string(resource.Content))
 			if cssTruncated {
 				truncated = true
 			}
 			for _, cssURL := range cssURLs {
-				cssReference := assetReference{rawURL: cssURL, baseURL: response.Request.URL, kind: "image"}
+				cssBase, _ := url.Parse(resource.ResponseURL)
+				cssReference := assetReference{rawURL: cssURL, baseURL: cssBase, kind: "image"}
 				key := assetReferenceKey(cssReference)
 				if _, exists := queued[key]; exists {
 					continue
 				}
-				if len(queue) >= maxMiscAssetsPerRun {
+				if len(queue) >= maxAssetsPerRun {
 					truncated = true
 					continue
 				}
@@ -426,7 +569,7 @@ func discoverMiscAssetReferences(document *gohtml.Node, pageURL *url.URL) ([]ass
 			if _, exists := seen[key]; exists {
 				return
 			}
-			if len(references) >= maxMiscAssetsPerRun {
+			if len(references) >= maxAssetsPerRun {
 				truncated = true
 				return
 			}
@@ -507,7 +650,7 @@ func parseSrcset(value string) []string {
 		candidate = strings.TrimRight(candidate, ",")
 		if candidate != "" && !strings.HasPrefix(strings.ToLower(candidate), "data:") {
 			urls = append(urls, candidate)
-			if len(urls) >= maxMiscAssetsPerRun {
+			if len(urls) >= maxAssetsPerRun {
 				break
 			}
 		}
@@ -525,10 +668,10 @@ func parseSrcset(value string) []string {
 
 func cssImageURLs(content string) ([]string, bool) {
 	content = cssCommentPattern.ReplaceAllString(content, "")
-	matches := cssURLPattern.FindAllStringSubmatch(content, maxMiscAssetsPerRun+1)
-	truncated := len(matches) > maxMiscAssetsPerRun
+	matches := cssURLPattern.FindAllStringSubmatch(content, maxAssetsPerRun+1)
+	truncated := len(matches) > maxAssetsPerRun
 	if truncated {
-		matches = matches[:maxMiscAssetsPerRun]
+		matches = matches[:maxAssetsPerRun]
 	}
 	var urls []string
 	for _, match := range matches {

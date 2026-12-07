@@ -189,13 +189,15 @@ func TestRunPageArchivesMissingIdentityAsMisc(t *testing.T) {
 	}
 }
 
-func TestRunPageRecordsAllowlistedBundleReferencesWithoutFetching(t *testing.T) {
+func TestRunPageFetchesAndArchivesOnlyAllowlistedBundles(t *testing.T) {
 	bundleRequests := make(chan struct{}, 1)
+	offsiteRequests := make(chan struct{}, 1)
 	var offsiteURL string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			bundleRequests <- struct{}{}
-			http.NotFound(w, r)
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte("window.bundle = true;"))
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
@@ -207,7 +209,10 @@ func TestRunPageRecordsAllowlistedBundleReferencesWithoutFetching(t *testing.T) 
 	}))
 	defer server.Close()
 
-	offsite := httptest.NewServer(http.NotFoundHandler())
+	offsite := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		offsiteRequests <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
 	defer offsite.Close()
 	offsiteAddress, err := url.Parse(offsite.URL)
 	if err != nil {
@@ -217,13 +222,16 @@ func TestRunPageRecordsAllowlistedBundleReferencesWithoutFetching(t *testing.T) 
 
 	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
 	archiveRoot := t.TempDir()
-	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
-		t.Fatal(err)
+	if err := RunPage(context.Background(), site, page, archiveRoot); err == nil {
+		t.Fatal("RunPage() error = nil; want partial bundle-capture error for rejected host")
 	}
 
 	_, metadata := readSnapshotMetadata(t, archiveRoot)
 	if metadata.BundleDiscoveryStatus != "complete" || len(metadata.BundleReferences) != 2 {
 		t.Fatalf("bundle discovery metadata = %#v", metadata)
+	}
+	if metadata.BundleCaptureStatus != "partial" || len(metadata.Bundles) != 2 {
+		t.Fatalf("bundle capture metadata = %#v", metadata)
 	}
 	if metadata.BundleReferences[0].PolicyStatus != "allowed" ||
 		strings.Join(metadata.BundleReferences[0].Names, ",") != "HomeBundle,NavigationBundle" ||
@@ -235,8 +243,27 @@ func TestRunPageRecordsAllowlistedBundleReferencesWithoutFetching(t *testing.T) 
 	}
 	select {
 	case <-bundleRequests:
-		t.Fatal("bundle request was issued during discovery-only phase")
+	case <-time.After(time.Second):
+		t.Fatal("allowed bundle was not fetched")
+	}
+	select {
+	case <-bundleRequests:
+		t.Fatal("duplicate bundle URL was fetched more than once")
 	default:
+	}
+	select {
+	case <-offsiteRequests:
+		t.Fatal("disallowed bundle host received a request")
+	default:
+	}
+	if metadata.Bundles[0].FetchStatus != "archived" || metadata.Bundles[0].ArchivePath == "" {
+		t.Fatalf("allowed bundle result = %#v", metadata.Bundles[0])
+	}
+	if _, err := os.Stat(filepath.Join(archiveRoot, filepath.FromSlash(metadata.Bundles[0].ArchivePath))); err != nil {
+		t.Fatalf("archived bundle is missing: %v", err)
+	}
+	if metadata.Bundles[1].FetchStatus != "rejected" {
+		t.Fatalf("offsite bundle result = %#v; want rejected", metadata.Bundles[1])
 	}
 }
 
@@ -280,6 +307,9 @@ func TestRunPageCapturesBoundedMiscAssetsAndCSSImages(t *testing.T) {
 	if metadata.MiscAssetCaptureStatus != "complete" || metadata.MiscAssetCaptureTruncated {
 		t.Fatalf("asset capture status = %q, truncated = %t", metadata.MiscAssetCaptureStatus, metadata.MiscAssetCaptureTruncated)
 	}
+	if metadata.BundleCaptureStatus != "complete" || requested["/app.js"] != 1 {
+		t.Fatalf("bundle capture status = %q, app.js requests = %d; want complete and one fetch", metadata.BundleCaptureStatus, requested["/app.js"])
+	}
 	if len(metadata.MiscAssets) != 5 {
 		t.Fatalf("captured %d assets; want 5: %#v", len(metadata.MiscAssets), metadata.MiscAssets)
 	}
@@ -310,8 +340,8 @@ func TestRunPageKeepsMiscSnapshotWhenAssetCaptureFails(t *testing.T) {
 
 	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", true)
 	archiveRoot := t.TempDir()
-	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
-		t.Fatalf("RunPage() error = %v; want archived page despite asset failure", err)
+	if err := RunPage(context.Background(), site, page, archiveRoot); err == nil {
+		t.Fatal("RunPage() error = nil; want incomplete-asset error")
 	}
 
 	snapshotPath, metadata := readSnapshotMetadata(t, archiveRoot)
@@ -323,6 +353,9 @@ func TestRunPageKeepsMiscSnapshotWhenAssetCaptureFails(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(snapshotPath, "page.html")); err != nil {
 		t.Fatalf("misc page was not archived after asset failure: %v", err)
+	}
+	if state, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile); err != nil || state != nil {
+		t.Fatalf("incomplete crawl advanced last-success state: %#v, %v", state, err)
 	}
 }
 
@@ -406,7 +439,7 @@ func TestRunPageCapsMiscAssetRequests(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html")
 			var page strings.Builder
 			page.WriteString("<html><head></head><body>")
-			for index := 0; index <= maxMiscAssetsPerRun; index++ {
+			for index := 0; index <= maxAssetsPerRun; index++ {
 				fmt.Fprintf(&page, `<img src="/image-%d.png">`, index)
 			}
 			page.WriteString("</body></html>")
@@ -421,13 +454,13 @@ func TestRunPageCapsMiscAssetRequests(t *testing.T) {
 
 	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", true)
 	archiveRoot := t.TempDir()
-	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
-		t.Fatal(err)
+	if err := RunPage(context.Background(), site, page, archiveRoot); err == nil {
+		t.Fatal("RunPage() error = nil; want incomplete-capture error at the per-run limit")
 	}
 
 	_, metadata := readSnapshotMetadata(t, archiveRoot)
-	if assetRequests != maxMiscAssetsPerRun {
-		t.Fatalf("asset requests = %d; want maximum %d", assetRequests, maxMiscAssetsPerRun)
+	if assetRequests != maxAssetsPerRun {
+		t.Fatalf("asset requests = %d; want maximum %d", assetRequests, maxAssetsPerRun)
 	}
 	if !metadata.MiscAssetCaptureTruncated || metadata.MiscAssetCaptureStatus != "partial" {
 		t.Fatalf("asset capture metadata = %#v; want truncated partial capture", metadata)
@@ -459,8 +492,8 @@ func TestRunPageDoesNotRequestMiscAssetsOutsideAllowlist(t *testing.T) {
 
 	site, page := testRegistry(t, source.URL, registry.Unauthenticated, "Home", true)
 	archiveRoot := t.TempDir()
-	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
-		t.Fatal(err)
+	if err := RunPage(context.Background(), site, page, archiveRoot); err == nil {
+		t.Fatal("RunPage() error = nil; want incomplete-capture error for rejected asset")
 	}
 
 	_, metadata := readSnapshotMetadata(t, archiveRoot)

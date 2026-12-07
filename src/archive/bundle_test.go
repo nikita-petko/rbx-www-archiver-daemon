@@ -1,0 +1,65 @@
+package archive
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestWriteBundlesArchivesImmutableVersionWithFallbackName(t *testing.T) {
+	root := t.TempDir()
+	const (
+		registryKey   = "home"
+		accessProfile = "unauthenticated"
+		crawlID       = "run-1"
+	)
+	input := []BundleMetadata{{
+		URL:             "https://www.roblox.com/assets/app.js",
+		ResponseURL:     "https://www.roblox.com/assets/app.js",
+		ResponseStatus:  200,
+		FetchStatus:     "archived",
+		SourceMapStatus: "not_scanned",
+		ReferringPages:  []string{"home/unauthenticated"},
+		Content:         []byte("window.bundle = true;"),
+	}}
+
+	got, err := WriteBundles(root, registryKey, accessProfile, crawlID, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].BundleName == "" || !got[0].BundleNameMissing ||
+		got[0].SHA256 == "" || got[0].ContentVersion != got[0].SHA256 || got[0].ArchivePath == "" {
+		t.Fatalf("bundle metadata = %#v", got)
+	}
+	if !strings.HasPrefix(got[0].ArchivePath, filepath.Join("bundles", got[0].BundleName, accessProfile, got[0].ContentVersion)) {
+		t.Fatalf("bundle archive path = %q", got[0].ArchivePath)
+	}
+	bundlePath := filepath.Join(root, filepath.FromSlash(got[0].ArchivePath))
+	content, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != string(input[0].Content) {
+		t.Fatalf("bundle.js = %q; want %q", content, input[0].Content)
+	}
+
+	metadataPath := filepath.Join(filepath.Dir(bundlePath), "metadata.json")
+	metadataBytes, err := os.ReadFile(metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted BundleMetadata
+	if err := json.Unmarshal(metadataBytes, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if persisted.BundleName != got[0].BundleName || persisted.SHA256 != got[0].SHA256 {
+		t.Fatalf("persisted bundle metadata = %#v", persisted)
+	}
+
+	repeated, err := WriteBundles(root, registryKey, accessProfile, crawlID, input)
+	if err == nil || repeated[0].FetchStatus != "archive_failed" {
+		t.Fatalf("repeated bundle write = %#v, %v; want immutable archive error", repeated, err)
+	}
+}

@@ -1,0 +1,150 @@
+package archive
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type BundleMetadata struct {
+	BundleName        string   `json:"bundle_name"`
+	BundleNameMissing bool     `json:"bundle_name_missing"`
+	BundleNames       []string `json:"declared_bundle_names,omitempty"`
+	BundleSources     []string `json:"bundle_sources,omitempty"`
+	URL               string   `json:"url"`
+	ResponseURL       string   `json:"response_url,omitempty"`
+	ContentType       string   `json:"content_type,omitempty"`
+	ResponseStatus    int      `json:"response_status,omitempty"`
+	ETag              string   `json:"etag,omitempty"`
+	LastModified      string   `json:"last_modified,omitempty"`
+	SHA256            string   `json:"sha256,omitempty"`
+	ContentVersion    string   `json:"content_version,omitempty"`
+	FetchStatus       string   `json:"fetch_status"`
+	FetchError        string   `json:"fetch_error,omitempty"`
+	SourceMapStatus   string   `json:"source_map_status"`
+	ReferringPages    []string `json:"referring_pages"`
+	ArchivePath       string   `json:"archive_path,omitempty"`
+	Content           []byte   `json:"-"`
+}
+
+func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []BundleMetadata) ([]BundleMetadata, error) {
+	results := make([]BundleMetadata, len(bundles))
+	copy(results, bundles)
+	if len(results) == 0 {
+		return results, nil
+	}
+	if strings.TrimSpace(root) == "" || registryKey == "" || accessProfile == "" || crawlID == "" {
+		return results, fmt.Errorf("archive root, registry key, access profile, and crawl ID are required")
+	}
+	rootPath, err := filepath.Abs(root)
+	if err != nil {
+		return results, fmt.Errorf("resolve archive root: %w", err)
+	}
+
+	var writeErrors []error
+	for index := range results {
+		bundle := &results[index]
+		if bundle.FetchStatus != "archived" {
+			continue
+		}
+		if bundle.URL == "" {
+			bundle.FetchStatus = "archive_failed"
+			bundle.FetchError = "bundle URL is missing"
+			writeErrors = append(writeErrors, fmt.Errorf("bundle %d has no URL", index))
+			continue
+		}
+
+		digest := sha256.Sum256(bundle.Content)
+		bundle.SHA256 = hex.EncodeToString(digest[:])
+		bundle.ContentVersion = bundle.SHA256
+		if bundle.BundleName == "" {
+			urlDigest := sha256.Sum256([]byte(bundle.URL))
+			bundle.BundleName = "unnamed-" + hex.EncodeToString(urlDigest[:8])
+			bundle.BundleNameMissing = true
+		}
+
+		observationID := sha256.Sum256([]byte(bundle.URL))
+		observationPath := filepath.Join(
+			rootPath,
+			"bundles",
+			safeSegment(bundle.BundleName),
+			safeSegment(accessProfile),
+			safeSegment(bundle.ContentVersion),
+			"observations",
+			safeSegment(registryKey),
+			safeSegment(crawlID),
+			hex.EncodeToString(observationID[:8]),
+		)
+		parent := filepath.Dir(observationPath)
+		if err := os.MkdirAll(parent, 0755); err != nil {
+			markBundleArchiveFailure(bundle, err)
+			writeErrors = append(writeErrors, fmt.Errorf("create bundle observation directory: %w", err))
+			continue
+		}
+		if _, err := os.Lstat(observationPath); err == nil {
+			markBundleArchiveFailure(bundle, fmt.Errorf("observation already exists"))
+			writeErrors = append(writeErrors, fmt.Errorf("bundle observation already exists at %q", observationPath))
+			continue
+		} else if !os.IsNotExist(err) {
+			markBundleArchiveFailure(bundle, err)
+			writeErrors = append(writeErrors, fmt.Errorf("check bundle observation path: %w", err))
+			continue
+		}
+
+		bundle.ArchivePath = filepath.ToSlash(filepath.Join(
+			"bundles",
+			safeSegment(bundle.BundleName),
+			safeSegment(accessProfile),
+			safeSegment(bundle.ContentVersion),
+			"observations",
+			safeSegment(registryKey),
+			safeSegment(crawlID),
+			hex.EncodeToString(observationID[:8]),
+			"bundle.js",
+		))
+		staging, err := os.MkdirTemp(parent, ".bundle-pending-")
+		if err != nil {
+			markBundleArchiveFailure(bundle, err)
+			writeErrors = append(writeErrors, fmt.Errorf("stage bundle observation: %w", err))
+			continue
+		}
+		metadataPath := filepath.Join(staging, "metadata.json")
+		if err := writeSyncedFile(filepath.Join(staging, "bundle.js"), bundle.Content); err != nil {
+			_ = os.RemoveAll(staging)
+			markBundleArchiveFailure(bundle, err)
+			writeErrors = append(writeErrors, fmt.Errorf("write bundle content: %w", err))
+			continue
+		}
+		metadataJSON, err := json.MarshalIndent(bundle, "", "  ")
+		if err != nil {
+			_ = os.RemoveAll(staging)
+			markBundleArchiveFailure(bundle, err)
+			writeErrors = append(writeErrors, fmt.Errorf("encode bundle metadata: %w", err))
+			continue
+		}
+		metadataJSON = append(metadataJSON, '\n')
+		if err := writeSyncedFile(metadataPath, metadataJSON); err != nil {
+			_ = os.RemoveAll(staging)
+			markBundleArchiveFailure(bundle, err)
+			writeErrors = append(writeErrors, fmt.Errorf("write bundle metadata: %w", err))
+			continue
+		}
+		if err := os.Rename(staging, observationPath); err != nil {
+			_ = os.RemoveAll(staging)
+			markBundleArchiveFailure(bundle, err)
+			writeErrors = append(writeErrors, fmt.Errorf("publish bundle observation: %w", err))
+		}
+	}
+	return results, errors.Join(writeErrors...)
+}
+
+func markBundleArchiveFailure(bundle *BundleMetadata, err error) {
+	bundle.FetchStatus = "archive_failed"
+	bundle.FetchError = err.Error()
+	bundle.ArchivePath = ""
+}
