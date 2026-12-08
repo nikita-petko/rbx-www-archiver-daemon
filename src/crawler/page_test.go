@@ -337,6 +337,51 @@ func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 	}
 }
 
+func TestRunPageRecordsHTTPFailureWithoutAdvancingState(t *testing.T) {
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount.Add(1)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	err := RunPage(context.Background(), site, page, archiveRoot)
+	if err == nil || !strings.Contains(err.Error(), "returned HTTP status 401") {
+		t.Fatalf("RunPage() error = %v; want HTTP 401 failure", err)
+	}
+	if got := requestCount.Load(); got != 1 {
+		t.Fatalf("page request count = %d; authorization failure should not retry", got)
+	}
+
+	state, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+	if err != nil || state != nil {
+		t.Fatalf("page state after failed run = %#v, %v; want no successful state", state, err)
+	}
+	failurePaths, err := filepath.Glob(filepath.Join(
+		archiveRoot, "failures", page.Key, page.AccessProfile, "*.json",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(failurePaths) != 1 {
+		t.Fatalf("failure manifests = %v; want exactly one", failurePaths)
+	}
+	contents, err := os.ReadFile(failurePaths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failure archive.PageRunFailure
+	if err := json.Unmarshal(contents, &failure); err != nil {
+		t.Fatal(err)
+	}
+	if failure.RegistryKey != page.Key || failure.AccessProfile != page.AccessProfile ||
+		failure.RequestedURL != server.URL || !strings.Contains(failure.Error, "returned HTTP status 401") {
+		t.Fatalf("failure manifest = %#v", failure)
+	}
+}
+
 func TestRunPageArchivesMissingIdentityAsMisc(t *testing.T) {
 	rawHTML := []byte("<html><head><title>Legacy</title></head><body>legacy page</body></html>")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

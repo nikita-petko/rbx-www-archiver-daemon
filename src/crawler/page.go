@@ -99,7 +99,7 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	return errors.Join(runErrors...)
 }
 
-func RunPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions) error {
+func RunPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions) (runErr error) {
 	unlock := lockPageRun(page)
 	defer unlock()
 
@@ -112,6 +112,27 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		}
 	}
 
+	attemptStartedAt := time.Now().UTC()
+	attemptCrawlID := attemptStartedAt.Format("20060102T150405.000000000Z")
+	var requestedURL string
+	defer func() {
+		if runErr == nil {
+			return
+		}
+		failure := archive.PageRunFailure{
+			CrawlID:       attemptCrawlID,
+			RegistryKey:   page.Key,
+			AccessProfile: page.AccessProfile,
+			RequestedURL:  requestedURL,
+			StartedAt:     attemptStartedAt,
+			FailedAt:      time.Now().UTC(),
+			Error:         runErr.Error(),
+		}
+		if err := archive.WritePageRunFailure(archiveRoot, failure); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("record failed page run: %w", err))
+		}
+	}()
+
 	previousState, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
 	if err != nil {
 		return fmt.Errorf("load previous page state: %w", err)
@@ -120,6 +141,7 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	if err != nil {
 		return fmt.Errorf("resolve page URL: %w", err)
 	}
+	requestedURL = requestURL
 	parsedRequestURL, err := url.Parse(requestURL)
 	if err != nil {
 		return fmt.Errorf("parse page URL: %w", err)

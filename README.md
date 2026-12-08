@@ -120,6 +120,9 @@ allowlists, then add expected control-page identities to
 registry entry. Set both `--page-key` and `--access-profile` (or `PAGE_KEY` and
 `ACCESS_PROFILE`) to target one entry instead. `--max-concurrency` /
 `MAX_CONCURRENCY` sets the global page/profile run limit and defaults to `1`:
+Failed attempts are recorded as JSON under `failures/`; with a Git-managed
+archive, these records are kept in `.git/archiver-run-failures/`. They never
+advance the last-success state.
 
 ```sh
 go run -mod=vendor main.go \
