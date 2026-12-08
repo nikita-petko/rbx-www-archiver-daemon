@@ -177,6 +177,147 @@ func TestVerbosePageRunLogging(t *testing.T) {
 	}
 }
 
+func TestCrawlSummaryLogging(t *testing.T) {
+	const script = "//# sourceMappingURL=/app.js.map?token=query-secret\n"
+	const sourceMap = `{"version":3,"sources":["app.js"],"sourcesContent":["hello"]}`
+	for _, test := range []struct {
+		name string
+		want []string
+	}{
+		{"success", []string{
+			"Result:       success", "2 selected | 2 started | 2 succeeded | 0 failed | 0 canceled | 0 not started",
+			"Snapshots:    2 published | 0 incomplete", "Changes:      2 initial",
+			"Bundles:      2 references | 2 observed | 2 available",
+			"Source maps:  2 observed | 2 parsed | 0 unparsed | 2 source observations",
+			fmt.Sprintf("Asset I/O:    2 fetches | %d B read", len(script)+len(sourceMap)),
+			fmt.Sprintf("Page budgets: 4 requests | %d B accounted", 2*(len(script)+len(sourceMap))),
+			fmt.Sprintf("bundles %d B | maps %d B | sources 10 B", 2*len(script), 2*len(sourceMap)),
+		}},
+		{"failure", []string{"Result:       failed", "2 selected | 2 started | 0 succeeded | 2 failed | 0 canceled | 0 not started", "1 2xx | 0 3xx | 1 4xx", "Snapshots:    1 published | 1 incomplete", "Source maps:  1 observed | 0 parsed | 1 unparsed"}},
+		{"canceled", []string{"Result:       canceled", "2 selected | 1 started | 0 succeeded | 0 failed | 1 canceled | 1 not started"}},
+		{"single", []string{"Result:       success", "1 selected | 1 started | 1 succeeded | 0 failed | 0 canceled | 0 not started", "Asset I/O:    2 fetches"}},
+		{"failure-record", []string{"Result:       failed", "1 selected | 1 started | 0 succeeded | 1 failed", "1 failure record write failures"}},
+		{"invalid-layout", []string{"Result:       failed | layout: invalid", "1 selected | 1 started | 0 succeeded | 1 failed", "Asset I/O:    0 fetches"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			command := exec.Command(os.Args[0], "-test.run=^TestCrawlSummaryLoggingHelper$", "-logtostderr=true")
+			command.Env = append(os.Environ(), "ARCHIVER_SUMMARY_TEST="+test.name)
+			output, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("summary helper: %v: %s", err, output)
+			}
+			logs := string(output)
+			if strings.Count(logs, "Crawl summary\n") != 1 {
+				t.Errorf("expected exactly one summary: %s", logs)
+			}
+			for _, expected := range test.want {
+				if !strings.Contains(logs, expected) {
+					t.Errorf("missing %q in logs: %s", expected, logs)
+				}
+			}
+			if strings.Contains(logs, "query-secret") {
+				t.Errorf("summary exposed a URL query: %s", logs)
+			}
+		})
+	}
+}
+
+func TestFormatSummaryBytes(t *testing.T) {
+	for _, test := range []struct {
+		bytes int64
+		want  string
+	}{
+		{0, "0 B"},
+		{1023, "1023 B"},
+		{1024, "1.0 KiB (1024 B)"},
+		{1536, "1.5 KiB (1536 B)"},
+		{1 << 20, "1.0 MiB (1048576 B)"},
+		{1 << 40, "1.0 TiB (1099511627776 B)"},
+	} {
+		if got := formatBytes(test.bytes); got != test.want {
+			t.Errorf("formatBytes(%d) = %q, want %q", test.bytes, got, test.want)
+		}
+	}
+}
+
+func TestCrawlSummaryLoggingHelper(t *testing.T) {
+	mode := os.Getenv("ARCHIVER_SUMMARY_TEST")
+	if mode == "" {
+		t.Skip("subprocess helper")
+	}
+	requestStarted := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/one", "/two":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><meta name="page-meta" data-internal-page-name="Home"><script src="/app.js?token=query-secret"></script></head></html>`))
+		case "/bad":
+			w.WriteHeader(http.StatusForbidden)
+		case "/wait":
+			close(requestStarted)
+			<-request.Context().Done()
+		case "/app.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte("//# sourceMappingURL=/app.js.map?token=query-secret\n"))
+		case "/app.js.map":
+			if mode == "failure" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":3,"sources":["app.js"],"sourcesContent":["hello"]}`))
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	defer server.Close()
+	firstPath, secondPath := "/one", "/two"
+	if mode == "failure" || mode == "failure-record" {
+		secondPath = "/bad"
+		if mode == "failure-record" {
+			firstPath = "/bad"
+		}
+	} else if mode == "canceled" {
+		firstPath = "/wait"
+	}
+	site, first := testRegistry(t, server.URL+firstPath+"?token=query-secret", registry.Unauthenticated, "Home", false)
+	second := first
+	second.Key = "second"
+	second.URL = server.URL + secondPath + "?token=query-secret"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if mode == "canceled" {
+		go func() {
+			<-requestStarted
+			cancel()
+		}()
+	}
+	concurrency := 2
+	if mode == "canceled" {
+		concurrency = 1
+	}
+	var err error
+	root := t.TempDir()
+	options := RunOptions{}
+	if mode == "failure-record" {
+		root = filepath.Join(root, "not-a-directory")
+		if err := os.WriteFile(root, []byte("file"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mode == "invalid-layout" {
+		options.LayoutMode = archive.LayoutMode("query-secret")
+	}
+	if mode == "single" || mode == "failure-record" || mode == "invalid-layout" {
+		err = RunPageWithOptions(ctx, site, first, root, options)
+	} else {
+		err = RunPagesWithOptions(ctx, site, []registry.Page{first, second}, root, options, concurrency)
+	}
+	if (err != nil) != (mode == "failure" || mode == "canceled" || mode == "failure-record" || mode == "invalid-layout") {
+		t.Fatalf("unexpected run error: %v", err)
+	}
+}
+
 func TestGitLayoutWithoutGitWarning(t *testing.T) {
 	command := exec.Command(os.Args[0], "-test.run=^TestGitLayoutWarningHelper$", "-logtostderr=true")
 	command.Env = append(os.Environ(), "ARCHIVER_GIT_LAYOUT_WARNING_TEST=1")

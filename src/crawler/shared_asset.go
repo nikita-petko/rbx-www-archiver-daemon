@@ -24,10 +24,14 @@ type assetFlight struct {
 }
 
 type sharedAssetFetches struct {
-	mu       sync.Mutex
-	inflight map[assetFlightKey]*assetFlight
-	cached   map[assetFlightKey]assetFlightResult
-	bytes    int64
+	mu        sync.Mutex
+	inflight  map[assetFlightKey]*assetFlight
+	cached    map[assetFlightKey]assetFlightResult
+	bytes     int64
+	fetches   int
+	readBytes int64
+	cacheHits int
+	joined    int
 }
 
 func newSharedAssetFetches() *sharedAssetFetches {
@@ -40,10 +44,12 @@ func newSharedAssetFetches() *sharedAssetFetches {
 func (shared *sharedAssetFetches) fetch(ctx context.Context, key assetFlightKey, fetch func() assetFlightResult) assetFlightResult {
 	shared.mu.Lock()
 	if cached, ok := shared.cached[key]; ok {
+		shared.cacheHits++
 		shared.mu.Unlock()
 		return cached
 	}
 	if flight, ok := shared.inflight[key]; ok {
+		shared.joined++
 		shared.mu.Unlock()
 		select {
 		case <-flight.done:
@@ -54,10 +60,12 @@ func (shared *sharedAssetFetches) fetch(ctx context.Context, key assetFlightKey,
 	}
 	flight := &assetFlight{done: make(chan struct{})}
 	shared.inflight[key] = flight
+	shared.fetches++
 	shared.mu.Unlock()
 
 	result := fetch()
 	shared.mu.Lock()
+	shared.readBytes += result.bytesRead
 	flight.result = result
 	if (result.resource.Status == "archived" || result.resource.Status == "not_modified") &&
 		len(shared.cached) < 1024 && result.bytesRead <= maxAssetRunBytes-shared.bytes {

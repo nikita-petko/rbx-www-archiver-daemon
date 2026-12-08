@@ -35,6 +35,7 @@ type RunOptions struct {
 	GitHubConfig             archive.GitHubConfig
 	Limits                   CrawlLimits
 	LayoutMode               archive.LayoutMode
+	StartedAt                time.Time
 }
 
 type CrawlLimits struct {
@@ -90,7 +91,11 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 	return RunPageWithOptions(ctx, site, page, archiveRoot, RunOptions{})
 }
 
-func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []registry.Page, archiveRoot string, options RunOptions, maxConcurrency int) error {
+func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []registry.Page, archiveRoot string, options RunOptions, maxConcurrency int) (runErr error) {
+	started := runStart(options)
+	stats := make([]pageRunStats, len(pages))
+	sharedAssets := newSharedAssetFetches()
+	defer func() { logRunSummary(started, pages, stats, sharedAssets, options, maxConcurrency, runErr) }()
 	if maxConcurrency < 1 {
 		return fmt.Errorf("maximum page concurrency must be greater than zero")
 	}
@@ -104,7 +109,6 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 		page  registry.Page
 	}
 	jobs := make(chan pageJob)
-	sharedAssets := newSharedAssetFetches()
 	runErrors := make([]error, len(pages))
 	workerCount := min(maxConcurrency, len(pages))
 	glog.V(51).Infof("Crawl batch started pages=%d concurrency=%d", len(pages), workerCount)
@@ -114,7 +118,10 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 		go func() {
 			defer workers.Done()
 			for job := range jobs {
-				if err := runPageWithOptions(ctx, site, job.page, archiveRoot, options, sharedAssets); err != nil {
+				stats[job.index].started = true
+				err := runPageWithOptions(ctx, site, job.page, archiveRoot, options, sharedAssets, &stats[job.index])
+				stats[job.index].err = err
+				if err != nil {
 					runErrors[job.index] = fmt.Errorf("page %q (%s): %w", job.page.Key, job.page.AccessProfile, err)
 				}
 			}
@@ -142,8 +149,16 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 }
 
 func RunPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions) (runErr error) {
+	started := runStart(options)
+	stats := make([]pageRunStats, 1)
+	stats[0].started = true
+	sharedAssets := newSharedAssetFetches()
+	defer func() {
+		stats[0].err = runErr
+		logRunSummary(started, []registry.Page{page}, stats, sharedAssets, options, 1, runErr)
+	}()
 	warnGitLayoutWithoutGit(options)
-	return runPageWithOptions(ctx, site, page, archiveRoot, options, nil)
+	return runPageWithOptions(ctx, site, page, archiveRoot, options, sharedAssets, &stats[0])
 }
 
 func warnGitLayoutWithoutGit(options RunOptions) {
@@ -152,7 +167,7 @@ func warnGitLayoutWithoutGit(options RunOptions) {
 	}
 }
 
-func runPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions, sharedAssets *sharedAssetFetches) (runErr error) {
+func runPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions, sharedAssets *sharedAssetFetches, stats *pageRunStats) (runErr error) {
 	unlock := lockPageRun(page)
 	defer unlock()
 
@@ -195,6 +210,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 			Error:         runErr.Error(),
 		}
 		if err := archive.WritePageRunFailure(archiveRoot, failure); err != nil {
+			stats.failureRecordFailed = true
 			glog.V(51).Infof("Page run failure record failed page=%q profile=%s attempt=%s", page.Key, page.AccessProfile, attemptCrawlID)
 			runErr = errors.Join(runErr, fmt.Errorf("record failed page run: %w", err))
 		}
@@ -240,6 +256,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return fmt.Errorf("fetch page %q: %w", page.Key, err)
 	}
 	defer response.Body.Close()
+	stats.httpStatus = response.StatusCode
 	glog.V(51).Infof("Page response page=%q profile=%s status=%d", page.Key, page.AccessProfile, response.StatusCode)
 
 	if response.StatusCode != nethttp.StatusOK {
@@ -262,6 +279,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	}
 
 	rawHTML, err := io.ReadAll(io.LimitReader(response.Body, maxPageResponseBytes+1))
+	stats.pageBytes = int64(len(rawHTML))
 	if err != nil {
 		return fmt.Errorf("read page %q response: %w", page.Key, err)
 	}
@@ -335,6 +353,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	} else if page.ArchiveMiscAssets {
 		metadata.MiscAssetCaptureStatus = "not_applicable"
 	}
+	stats.capture(metadata, recoveredSources, budget)
 	glog.V(51).Infof("Capture finished page=%q profile=%s crawl=%s bundles=%d bundle_status=%s source_tree_status=%s sources=%d misc_assets=%d misc_status=%s requests=%d bytes=%d", page.Key, page.AccessProfile, metadata.CrawlID, len(bundles), metadata.BundleCaptureStatus, metadata.SourceTreeStatus, len(recoveredSources), len(metadata.MiscAssets), metadata.MiscAssetCaptureStatus, budget.requests, budget.totalBytes)
 	if glog.V(52) {
 		for _, captured := range bundles {
@@ -365,8 +384,11 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	published := false
 	defer func() {
 		if err := prepared.Finish(published); err != nil {
+			stats.finalizationFailed = true
 			runErr = errors.Join(runErr, err)
 		}
+		stats.published = published
+		stats.incomplete = published && !complete
 	}()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -388,6 +410,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return fmt.Errorf("page archived with incomplete bundle or source-map capture; last-success state not advanced")
 	}
 	metadata = prepared.Metadata
+	stats.changes = &metadata.ChangeSignals
 	nextState := prepared.State
 
 	if options.GitIntegrationEnabled {
@@ -396,6 +419,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		if err := archive.CommitPageRun(ctx, archiveRoot, message, prepared.Paths(), nextState); err != nil {
 			return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)
 		}
+		stats.gitCommit = true
 		published = true
 		glog.V(51).Infof("Local Git commit completed page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 		if options.GitHubIntegrationEnabled {
@@ -409,6 +433,8 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 				AttemptedAt:   time.Now().UTC(),
 			}
 			commitSHA, pushErr := archive.PushGitHub(ctx, archiveRoot, options.GitHubConfig)
+			stats.syncAttempted = true
+			stats.syncFailed = pushErr != nil
 			status.CommitSHA = commitSHA
 			if pushErr != nil {
 				status.Status = "failed"
@@ -416,6 +442,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 				glog.Warningf("Local archive commit %s succeeded, but GitHub sync failed for page %s (%s): %v", commitSHA, page.Key, page.AccessProfile, pushErr)
 			}
 			if err := archive.WriteGitHubSyncStatus(archiveRoot, status); err != nil {
+				stats.syncStatusFailed = true
 				glog.Warningf("Could not write GitHub sync status for page %s (%s) crawl %s: %v", page.Key, page.AccessProfile, metadata.CrawlID, err)
 			}
 			glog.V(51).Infof("GitHub sync finished page=%q profile=%s crawl=%s status=%s", page.Key, page.AccessProfile, metadata.CrawlID, status.Status)

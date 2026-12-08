@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/golang/glog"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/alerting"
@@ -51,14 +52,17 @@ func main() {
 		glog.Fatalf("Invalid archive layout: %v", err)
 	}
 	work := func(ctx context.Context) error {
+		started := time.Now()
 		pages, warning, err := crawler.SelectCrawlPages(ctx, pageRegistry, *flags.PageKeys, *flags.AccessProfiles, os.Getenv("ROBLOX_AUTH_COOKIE"))
 		if err != nil {
+			glog.Infof("Crawl summary\n  Result:       preflight failed\n  Started:      %s | elapsed: %s", started.UTC().Format(time.RFC3339), time.Since(started).Round(time.Millisecond))
 			return err
 		}
 		if warning != "" {
 			glog.Warning(warning)
 		}
 		return crawler.RunPagesWithOptions(ctx, pageRegistry, pages, *flags.ArchiveRoot, crawler.RunOptions{
+			StartedAt:                started,
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
 			LayoutMode:               mode,

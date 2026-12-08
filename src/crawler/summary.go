@@ -1,0 +1,269 @@
+package crawler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/golang/glog"
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/archive"
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/registry"
+)
+
+type pageRunStats struct {
+	started, published, incomplete, gitCommit, syncAttempted, syncFailed, syncStatusFailed               bool
+	finalizationFailed, failureRecordFailed                                                              bool
+	err                                                                                                  error
+	httpStatus                                                                                           int
+	pageBytes, assetBytes, bundleBytes, mapBytes, sourceBytes, miscBytes                                 int64
+	assetRequests, references, bundles, bundleAvailable, bundleNotModified, bundleExcluded, bundleFailed int
+	maps, mapsParsed, sources, miscAssets, miscAvailable, miscExcluded, miscFailed                       int
+	identity                                                                                             string
+	discoveryTruncated, bundleTruncated, miscTruncated                                                   bool
+	changes                                                                                              *archive.PageChangeSignals
+}
+
+func (stats *pageRunStats) capture(metadata archive.PageMetadata, sources []archive.RecoveredSource, budget *assetCaptureBudget) {
+	stats.identity = metadata.IdentityClassification
+	stats.references = len(metadata.BundleReferences)
+	stats.discoveryTruncated = metadata.BundleDiscoveryTruncated
+	stats.bundleTruncated = metadata.BundleCaptureTruncated
+	stats.miscTruncated = metadata.MiscAssetCaptureTruncated
+	stats.sources = len(sources)
+	for _, source := range sources {
+		stats.sourceBytes += int64(len(source.Content))
+	}
+	stats.assetRequests = budget.requests
+	stats.assetBytes = budget.totalBytes
+	for _, bundle := range metadata.Bundles {
+		stats.bundles++
+		stats.bundleBytes += int64(len(bundle.Content))
+		switch bundle.FetchStatus {
+		case "archived":
+			stats.bundleAvailable++
+		case "not_modified":
+			stats.bundleAvailable++
+			stats.bundleNotModified++
+		case "excluded":
+			stats.bundleExcluded++
+		default:
+			stats.bundleFailed++
+		}
+		for _, sourceMap := range bundle.SourceMaps {
+			stats.maps++
+			stats.mapBytes += int64(len(sourceMap.Content))
+			if sourceMap.ParseStatus == "parsed" {
+				stats.mapsParsed++
+			}
+		}
+	}
+	for _, asset := range metadata.MiscAssets {
+		stats.miscAssets++
+		stats.miscBytes += int64(len(asset.Content))
+		switch asset.Status {
+		case "archived", "not_modified":
+			stats.miscAvailable++
+		case "excluded":
+			stats.miscExcluded++
+		default:
+			stats.miscFailed++
+		}
+	}
+}
+
+func runStart(options RunOptions) time.Time {
+	if !options.StartedAt.IsZero() {
+		return options.StartedAt
+	}
+	return time.Now()
+}
+
+func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStats, shared *sharedAssetFetches, options RunOptions, maxConcurrency int, runErr error) {
+	var startedCount, succeeded, failed, canceled, auth, unauth int
+	var responses, http2xx, http3xx, http4xx, http5xx, httpOther int
+	var control, variant, observed, misc, discoveryTruncated, bundleTruncated, miscTruncated int
+	var snapshots, incomplete, commits, syncAttempts, syncFailures, syncStatusFailures, finalizationFailures, failureRecordFailures int
+	var initial, changed, unchanged, unknown int
+	var pageBytes, assetBytes, bundleBytes, mapBytes, sourceBytes, miscBytes int64
+	var requests, references, bundles, bundleAvailable, bundleNotModified, bundleExcluded, bundleFailed int
+	var maps, mapsParsed, sources, miscAssets, miscAvailable, miscExcluded, miscFailed int
+	for index, page := range pages {
+		switch page.AccessProfile {
+		case registry.Authenticated:
+			auth++
+		case registry.Unauthenticated:
+			unauth++
+		}
+		stat := stats[index]
+		if !stat.started {
+			continue
+		}
+		startedCount++
+		switch {
+		case stat.err == nil:
+			succeeded++
+		case !stat.finalizationFailed && !stat.failureRecordFailed && (errors.Is(stat.err, context.Canceled) || errors.Is(stat.err, context.DeadlineExceeded)):
+			canceled++
+		default:
+			failed++
+		}
+		if stat.httpStatus != 0 {
+			responses++
+			switch stat.httpStatus / 100 {
+			case 2:
+				http2xx++
+			case 3:
+				http3xx++
+			case 4:
+				http4xx++
+			case 5:
+				http5xx++
+			default:
+				httpOther++
+			}
+		}
+		switch stat.identity {
+		case archive.IdentityControl:
+			control++
+		case archive.IdentityVariant:
+			variant++
+		case archive.IdentityObserved:
+			observed++
+		case archive.IdentityMisc:
+			misc++
+		}
+		if stat.discoveryTruncated {
+			discoveryTruncated++
+		}
+		if stat.bundleTruncated {
+			bundleTruncated++
+		}
+		if stat.miscTruncated {
+			miscTruncated++
+		}
+		if stat.published {
+			snapshots++
+		}
+		if stat.incomplete {
+			incomplete++
+		}
+		if stat.gitCommit {
+			commits++
+		}
+		if stat.syncAttempted {
+			syncAttempts++
+		}
+		if stat.syncFailed {
+			syncFailures++
+		}
+		if stat.syncStatusFailed {
+			syncStatusFailures++
+		}
+		if stat.finalizationFailed {
+			finalizationFailures++
+		}
+		if stat.failureRecordFailed {
+			failureRecordFailures++
+		}
+		if stat.published && !stat.incomplete && stat.changes != nil {
+			switch {
+			case !stat.changes.BaselineAvailable:
+				initial++
+			case stat.changes.Changed == nil:
+				unknown++
+			case *stat.changes.Changed:
+				changed++
+			default:
+				unchanged++
+			}
+		}
+		pageBytes += stat.pageBytes
+		assetBytes += stat.assetBytes
+		bundleBytes += stat.bundleBytes
+		mapBytes += stat.mapBytes
+		sourceBytes += stat.sourceBytes
+		miscBytes += stat.miscBytes
+		requests += stat.assetRequests
+		references += stat.references
+		bundles += stat.bundles
+		bundleAvailable += stat.bundleAvailable
+		bundleNotModified += stat.bundleNotModified
+		bundleExcluded += stat.bundleExcluded
+		bundleFailed += stat.bundleFailed
+		maps += stat.maps
+		mapsParsed += stat.mapsParsed
+		sources += stat.sources
+		miscAssets += stat.miscAssets
+		miscAvailable += stat.miscAvailable
+		miscExcluded += stat.miscExcluded
+		miscFailed += stat.miscFailed
+	}
+	result := "success"
+	if runErr != nil {
+		result = "failed"
+		if failed == 0 && (canceled > 0 || errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)) {
+			result = "canceled"
+		}
+	}
+	mode := options.LayoutMode
+	switch mode {
+	case "":
+		mode = archive.LayoutHistorical
+	case archive.LayoutHistorical, archive.LayoutGit:
+	default:
+		mode = "invalid"
+	}
+	assetConcurrency := options.Limits.MaxAssetConcurrency
+	if assetConcurrency == 0 {
+		assetConcurrency = 4
+	}
+	shared.mu.Lock()
+	fetches, readBytes, hits, joined := shared.fetches, shared.readBytes, shared.cacheHits, shared.joined
+	shared.mu.Unlock()
+	glog.Infof("Crawl summary\n"+
+		"  Result:       %s | layout: %s\n"+
+		"  Started:      %s | elapsed: %s\n"+
+		"  Concurrency:  %d pages | %d assets per page\n"+
+		"\n"+
+		"  Pages:        %d selected | %d started | %d succeeded | %d failed | %d canceled | %d not started\n"+
+		"  Profiles:     %d authenticated | %d unauthenticated (selected)\n"+
+		"  HTTP:         %d responses | %d 2xx | %d 3xx | %d 4xx | %d 5xx | %d other\n"+
+		"  Identities:   %d control | %d variant | %d observed | %d misc\n"+
+		"  Snapshots:    %d published | %d incomplete\n"+
+		"  Changes:      %d initial | %d changed | %d unchanged | %d unknown\n"+
+		"\n"+
+		"  Bundles:      %d references | %d observed | %d available (%d not modified) | %d excluded | %d failed\n"+
+		"  Source maps:  %d observed | %d parsed | %d unparsed | %d source observations\n"+
+		"  Misc assets:  %d observed | %d available | %d excluded | %d failed\n"+
+		"  Truncated:    %d discovery | %d bundle capture | %d misc capture (pages)\n"+
+		"  Asset I/O:    %d fetches | %s read | %d cache hits | %d in-flight joins\n"+
+		"  Page budgets: %d requests | %s accounted\n"+
+		"  Content:      HTML read %s | bundles %s | maps %s | sources %s | misc %s\n"+
+		"\n"+
+		"  Git:          %d commits | %d sync attempts | %d sync failures | %d sync status write failures\n"+
+		"  Errors:       %d finalization failures | %d failure record write failures",
+		result, mode, started.UTC().Format(time.RFC3339), time.Since(started).Round(time.Millisecond), maxConcurrency, assetConcurrency,
+		len(pages), startedCount, succeeded, failed, canceled, len(pages)-startedCount, auth, unauth,
+		responses, http2xx, http3xx, http4xx, http5xx, httpOther, control, variant, observed, misc,
+		snapshots, incomplete, initial, changed, unchanged, unknown,
+		references, bundles, bundleAvailable, bundleNotModified, bundleExcluded, bundleFailed,
+		maps, mapsParsed, maps-mapsParsed, sources, miscAssets, miscAvailable, miscExcluded, miscFailed,
+		discoveryTruncated, bundleTruncated, miscTruncated, fetches, formatBytes(readBytes), hits, joined,
+		requests, formatBytes(assetBytes), formatBytes(pageBytes), formatBytes(bundleBytes),
+		formatBytes(mapBytes), formatBytes(sourceBytes), formatBytes(miscBytes),
+		commits, syncAttempts, syncFailures, syncStatusFailures, finalizationFailures, failureRecordFailures)
+}
+
+func formatBytes(bytes int64) string {
+	if bytes < 1024 {
+		return fmt.Sprintf("%d B", bytes)
+	}
+	units := []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}
+	size, unit := float64(bytes), 0
+	for size >= 1024 && unit < len(units)-1 {
+		size /= 1024
+		unit++
+	}
+	return fmt.Sprintf("%.1f %s (%d B)", size, units[unit], bytes)
+}

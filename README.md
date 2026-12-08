@@ -132,6 +132,16 @@ Identical asset requests are coalesced and successful results are reused within
 each batch, with access profile, locale, credentials, redirect policy,
 validators, and response limit kept separate. The shared cache holds at most
 1,024 entries and 50 MiB; each page still applies its own capture limits.
+At the end of each batch, default-level logs summarize elapsed time (including
+profile selection and authentication), page outcomes and identities, HTTP
+responses, snapshots and changes, asset and source-map outcomes, truncation,
+and Git/sync results. Counts for bundles, maps, and sources are observations
+per page, not unique files. Asset fetches count shared HTTP fetch operations
+(not retries or redirects); response bytes count bodies read by those
+operations. Per-page asset budget requests and bytes can count a shared
+response more than once, as can the content-byte totals for bundles, maps,
+sources, and misc assets. HTML bytes count page bodies read, not headers or
+authentication traffic. A preflight failure is summarized separately.
 The asset allowlist includes `www.roblox.com`, `js.rbxcdn.com`,
 `css.rbxcdn.com`, and `sourcemaps.rbxcdn.com`; add other explicitly authorized
 asset hosts to `config/page-registry.json` as needed.
