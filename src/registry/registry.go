@@ -202,6 +202,42 @@ func (r *Registry) EnabledPages() []Page {
 	return pages
 }
 
+func (r *Registry) SelectPages(keys, profiles []string) ([]Page, error) {
+	selectedKeys := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		selectedKeys[key] = false
+	}
+	selectedProfiles := make(map[string]bool, len(profiles))
+	for _, profile := range profiles {
+		if err := validateAccessProfile(profile); err != nil {
+			return nil, err
+		}
+		selectedProfiles[profile] = true
+	}
+	var selected []Page
+	for _, page := range r.pages {
+		if !page.IsEnabled() || !selectedProfiles[page.AccessProfile] {
+			continue
+		}
+		if len(selectedKeys) > 0 {
+			if _, ok := selectedKeys[page.Key]; !ok {
+				continue
+			}
+			selectedKeys[page.Key] = true
+		}
+		selected = append(selected, copyPage(page))
+	}
+	for _, key := range keys {
+		if !selectedKeys[key] {
+			return nil, fmt.Errorf("no enabled page %q matches the selected access profiles", key)
+		}
+	}
+	if len(selected) == 0 {
+		return nil, fmt.Errorf("no enabled pages match the selected access profiles")
+	}
+	return selected, nil
+}
+
 func (r *Registry) FindPage(key, accessProfile string) (Page, error) {
 	if err := validateAccessProfile(accessProfile); err != nil {
 		return Page{}, err

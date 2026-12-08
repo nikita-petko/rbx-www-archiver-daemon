@@ -98,6 +98,34 @@ func TestProductionConfiguration(t *testing.T) {
 	}
 }
 
+func TestSelectPagesExcludesDisabledAndMissingProfiles(t *testing.T) {
+	disabled := false
+	site, err := New(Definition{
+		AllowedPageDomains: []string{"example.com"},
+		Pages: []Page{
+			{Key: "both", URL: "https://example.com/both", AccessProfile: Unauthenticated},
+			{Key: "both", URL: "https://example.com/both", AccessProfile: Authenticated},
+			{Key: "auth", URL: "https://example.com/auth", AccessProfile: Authenticated},
+			{Key: "disabled", URL: "https://example.com/disabled", AccessProfile: Unauthenticated, Enabled: &disabled},
+		},
+	}, PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages, err := site.SelectPages([]string{"both", "auth"}, []string{Unauthenticated, Authenticated})
+	if err != nil || len(pages) != 3 {
+		t.Fatalf("selected pages = %#v, %v; want three configured profiles", pages, err)
+	}
+	for _, key := range []string{"disabled", "missing"} {
+		if _, err := site.SelectPages([]string{key}, []string{Unauthenticated}); err == nil {
+			t.Errorf("selection accepted %q", key)
+		}
+	}
+	if _, err := site.SelectPages([]string{"auth"}, []string{Unauthenticated}); err == nil {
+		t.Fatal("selection accepted a key without the selected profile")
+	}
+}
+
 func TestNewResolvesRoutesAndValidatesExactHosts(t *testing.T) {
 	definition := Definition{
 		PageBaseURL:         "https://www.roblox.com",

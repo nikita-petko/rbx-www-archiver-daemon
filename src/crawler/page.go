@@ -102,6 +102,7 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 		page  registry.Page
 	}
 	jobs := make(chan pageJob)
+	sharedAssets := newSharedAssetFetches()
 	runErrors := make([]error, len(pages))
 	workerCount := min(maxConcurrency, len(pages))
 	glog.V(51).Infof("Crawl batch started pages=%d concurrency=%d", len(pages), workerCount)
@@ -111,7 +112,7 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 		go func() {
 			defer workers.Done()
 			for job := range jobs {
-				if err := RunPageWithOptions(ctx, site, job.page, archiveRoot, options); err != nil {
+				if err := runPageWithOptions(ctx, site, job.page, archiveRoot, options, sharedAssets); err != nil {
 					runErrors[job.index] = fmt.Errorf("page %q (%s): %w", job.page.Key, job.page.AccessProfile, err)
 				}
 			}
@@ -139,6 +140,10 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 }
 
 func RunPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions) (runErr error) {
+	return runPageWithOptions(ctx, site, page, archiveRoot, options, nil)
+}
+
+func runPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions, sharedAssets *sharedAssetFetches) (runErr error) {
 	unlock := lockPageRun(page)
 	defer unlock()
 
@@ -300,6 +305,7 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	glog.V(51).Infof("Page parsed page=%q profile=%s crawl=%s bytes=%d identity=%s bundle_references=%d discovery_truncated=%t", page.Key, page.AccessProfile, metadata.CrawlID, len(rawHTML), classification, len(bundleReferences), bundleDiscoveryTruncated)
 
 	budget := newAssetCaptureBudget(limits)
+	budget.shared = sharedAssets
 	bundles, recoveredSources, bundleCaptureTruncated := captureBundles(ctx, site, page, response.Request.URL, headers, bundleReferences, budget, archiveRoot, previousState)
 	bundles, bundleArchiveErr := archive.WriteBundles(archiveRoot, page.Key, page.AccessProfile, metadata.CrawlID, bundles)
 	metadata.Bundles = bundles
@@ -537,6 +543,7 @@ type assetCaptureBudget struct {
 	reserved   int64
 	fetched    map[string]fetchedResource
 	inflight   map[string]bool
+	shared     *sharedAssetFetches
 	limits     CrawlLimits
 }
 
@@ -1112,6 +1119,25 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		budget.mu.Unlock()
 	}()
 
+	fetch := func() assetFlightResult {
+		resource, read := fetchAssetHTTP(ctx, site, page, pageURL, assetURL, headers, validators, responseLimit)
+		return assetFlightResult{resource: resource, bytesRead: read}
+	}
+	var fetched assetFlightResult
+	if budget.shared == nil {
+		fetched = fetch()
+	} else {
+		origin := ""
+		if page.AccessProfile == registry.Authenticated {
+			origin = pageURL.Host
+		}
+		fetched = budget.shared.fetch(ctx, sharedAssetKey(assetURL, page.AccessProfile, origin, headers, responseLimit), fetch)
+	}
+	bytesRead = fetched.bytesRead
+	return fetched.resource
+}
+
+func fetchAssetHTTP(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, assetURL string, headers nethttp.Header, validators *assetValidators, responseLimit int64) (fetchedResource, int64) {
 	response, requestErr := crawlerhttp.DoWithRedirectPolicy(
 		ctx,
 		nethttp.MethodGet,
@@ -1127,7 +1153,7 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		},
 	)
 	if requestErr != nil {
-		return fetchedResource{Status: "failed", Error: "asset request failed"}
+		return fetchedResource{Status: "failed", Error: "asset request failed"}, 0
 	}
 	defer response.Body.Close()
 
@@ -1143,7 +1169,7 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	if response.Request == nil || !site.AllowsAssetURL(response.Request.URL.String()) {
 		resource.Status = "failed"
 		resource.Error = "asset final URL is outside the asset-domain allowlist"
-		return resource
+		return resource, 0
 	}
 	if response.StatusCode == nethttp.StatusNotModified {
 		if validators == nil || (validators.etag == "" && validators.lastModified == "") {
@@ -1152,7 +1178,7 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		} else {
 			resource.Status = "not_modified"
 		}
-		return resource
+		return resource, 0
 	}
 	if response.StatusCode != nethttp.StatusOK {
 		resource.Status = "failed"
@@ -1160,24 +1186,24 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		if response.StatusCode >= 300 && response.StatusCode < 400 {
 			resource.Error = "asset redirect was blocked by the asset-domain policy"
 		}
-		return resource
+		return resource, 0
 	}
 	content, readErr := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
-	bytesRead = int64(len(content))
+	bytesRead := int64(len(content))
 	if readErr != nil {
 		resource.Status = "failed"
 		resource.Error = "asset response could not be read"
-		return resource
+		return resource, bytesRead
 	}
 	if int64(len(content)) > responseLimit {
 		resource.Status = "failed"
 		resource.Error = "asset response exceeded the configured size limit"
-		return resource
+		return resource, bytesRead
 	}
 
 	resource.Status = "archived"
 	resource.Content = content
-	return resource
+	return resource, bytesRead
 }
 
 func readPreviousBundleContent(root string, state archive.BundleValidatorState, responseLimit int64) ([]byte, error) {

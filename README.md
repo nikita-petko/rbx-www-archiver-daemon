@@ -117,12 +117,23 @@ The checked-in configuration targets production (`www.roblox.com`) and maps
 concrete routes and profiles to their expected page identities. By default, the
 daemon crawls every enabled registry entry, including authenticated entries;
 those require an authorized account and `ROBLOX_AUTH_COOKIE`. Set both
-`--page-key` and `--access-profile` (or `PAGE_KEY` and
-`ACCESS_PROFILE`) to target one entry instead. `--max-concurrency` /
+`--page-keys` and `--access-profiles` (or `PAGE_KEYS` and
+`ACCESS_PROFILES`) accept comma-separated values. An empty page-key list
+selects all enabled pages matching the chosen profiles. Omitted profiles
+default to unauthenticated only when `ROBLOX_AUTH_COOKIE` is absent or empty,
+and to both profiles otherwise. An authenticated-only selection requires a
+valid cookie; when both profiles are selected, a missing or invalid cookie
+produces a warning and skips authenticated pages. Authentication is verified
+against `https://users.roblox.com/v1/users/authenticated` before each batch.
+`--max-concurrency` /
 `MAX_CONCURRENCY` sets the global page/profile run limit and defaults to `1`.
 `--max-asset-concurrency` / `MAX_ASSET_CONCURRENCY` limits concurrent asset
 requests per page run (default `4`; set to `1` for sequential fetching).
 With multiple page runs, total concurrency can reach the product of both limits.
+Identical asset requests are coalesced and successful results are reused within
+each batch, with access profile, locale, credentials, redirect policy,
+validators, and response limit kept separate. The shared cache holds at most
+1,024 entries and 50 MiB; each page still applies its own capture limits.
 The asset allowlist includes `www.roblox.com`, `js.rbxcdn.com`,
 `css.rbxcdn.com`, and `sourcemaps.rbxcdn.com`; add other explicitly authorized
 asset hosts to `config/page-registry.json` as needed.
@@ -156,8 +167,8 @@ references are recorded as skipped rather than fetched. For example:
 go run -mod=vendor main.go \
   --page-registry ../config/page-registry.json \
   --page-name-map ../config/path-page-names.json \
-  --page-key landing \
-  --access-profile unauthenticated \
+  --page-keys landing \
+  --access-profiles unauthenticated \
   --archive-root ../archive \
   --pulse
 ```

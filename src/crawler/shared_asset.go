@@ -1,0 +1,80 @@
+package crawler
+
+import (
+	"context"
+	"crypto/sha256"
+	"net/http"
+	"sync"
+)
+
+type assetFlightKey struct {
+	url, profile, origin, locale, etag, lastModified string
+	cookie                                           [sha256.Size]byte
+	responseLimit                                    int64
+}
+
+type assetFlightResult struct {
+	resource  fetchedResource
+	bytesRead int64
+}
+
+type assetFlight struct {
+	done   chan struct{}
+	result assetFlightResult
+}
+
+type sharedAssetFetches struct {
+	mu       sync.Mutex
+	inflight map[assetFlightKey]*assetFlight
+	cached   map[assetFlightKey]assetFlightResult
+	bytes    int64
+}
+
+func newSharedAssetFetches() *sharedAssetFetches {
+	return &sharedAssetFetches{
+		inflight: make(map[assetFlightKey]*assetFlight),
+		cached:   make(map[assetFlightKey]assetFlightResult),
+	}
+}
+
+func (shared *sharedAssetFetches) fetch(ctx context.Context, key assetFlightKey, fetch func() assetFlightResult) assetFlightResult {
+	shared.mu.Lock()
+	if cached, ok := shared.cached[key]; ok {
+		shared.mu.Unlock()
+		return cached
+	}
+	if flight, ok := shared.inflight[key]; ok {
+		shared.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.result
+		case <-ctx.Done():
+			return assetFlightResult{resource: fetchedResource{Status: "skipped", Error: "crawl context canceled"}}
+		}
+	}
+	flight := &assetFlight{done: make(chan struct{})}
+	shared.inflight[key] = flight
+	shared.mu.Unlock()
+
+	result := fetch()
+	shared.mu.Lock()
+	flight.result = result
+	if (result.resource.Status == "archived" || result.resource.Status == "not_modified") &&
+		len(shared.cached) < 1024 && result.bytesRead <= maxAssetRunBytes-shared.bytes {
+		shared.cached[key] = result
+		shared.bytes += result.bytesRead
+	}
+	delete(shared.inflight, key)
+	close(flight.done)
+	shared.mu.Unlock()
+	return result
+}
+
+func sharedAssetKey(assetURL, profile, origin string, headers http.Header, responseLimit int64) assetFlightKey {
+	return assetFlightKey{
+		url: assetURL, profile: profile, origin: origin,
+		locale: headers.Get("Accept-Language"), cookie: sha256.Sum256([]byte(headers.Get("Cookie"))),
+		etag: headers.Get("If-None-Match"), lastModified: headers.Get("If-Modified-Since"),
+		responseLimit: responseLimit,
+	}
+}

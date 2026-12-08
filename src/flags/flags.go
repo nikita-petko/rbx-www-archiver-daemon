@@ -21,11 +21,11 @@ var (
 	// PageNameMapPath is the path to expected page identities.
 	PageNameMapPath = flag.String("page-name-map", "config/path-page-names.json", "Path to the path-to-page-name map. (environment variable: PAGE_NAME_MAP_PATH)")
 
-	// PageKey selects one page from the registry.
-	PageKey = flag.String("page-key", "", "Registry key of the page to crawl. (environment variable: PAGE_KEY)")
+	// PageKeys selects pages from the registry.
+	PageKeys = flag.String("page-keys", "", "Comma-separated registry page keys; empty selects all. (environment variable: PAGE_KEYS)")
 
-	// AccessProfile selects the configured access profile.
-	AccessProfile = flag.String("access-profile", "", "Access profile for the selected page. (environment variable: ACCESS_PROFILE)")
+	// AccessProfiles selects configured access profiles.
+	AccessProfiles = flag.String("access-profiles", "", "Comma-separated access profiles. (environment variable: ACCESS_PROFILES)")
 
 	// MaxConcurrency limits concurrent enabled page/profile runs.
 	MaxConcurrency = flag.Int("max-concurrency", 1, "Maximum number of concurrent page/profile runs. (environment variable: MAX_CONCURRENCY)")
@@ -99,7 +99,7 @@ var (
 const FlagsUsageString string = `
 	[-h|--help] [--interval[=5m]] [--pulse]
 	[--page-registry[=config/page-registry.json]] [--page-name-map[=config/path-page-names.json]]
-	[--page-key[=]] [--access-profile[=]] [--max-concurrency[=1]] [--archive-root[=archive]] [--git-integration-enabled[=false]]
+	[--page-keys[=]] [--access-profiles[=]] [--max-concurrency[=1]] [--archive-root[=archive]] [--git-integration-enabled[=false]]
 	[--max-asset-concurrency[=4]]
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]

@@ -60,6 +60,105 @@ func testRegistry(t *testing.T, pageURL, profile, expectedName string, archiveMi
 	return site, page
 }
 
+func TestSelectCrawlPages(t *testing.T) {
+	site, err := registry.Load("../../config/page-registry.json", "../../config/path-page-names.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allUnauth, err := site.SelectPages(nil, []string{registry.Unauthenticated})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, keys, profiles, cookie string
+		valid                        bool
+		wantCount                    int
+		wantWarning, wantError       bool
+		wantChecks                   int
+	}{
+		{"default without cookie", "login, landing", "", "", false, 2, false, false, 0},
+		{"default with cookie", "login,landing", "", "secret", true, 3, false, false, 1},
+		{"default with invalid cookie", "login,landing", "", "secret", false, 2, true, false, 1},
+		{"both invalid", "login,home", "authenticated,unauthenticated", "secret", false, 1, true, false, 1},
+		{"both missing", "login", "authenticated,unauthenticated", "", false, 1, true, false, 1},
+		{"authenticated invalid", "login", "authenticated", "secret", false, 0, false, true, 1},
+		{"authenticated missing", "home", "authenticated", "", false, 0, false, true, 1},
+		{"authenticated valid", "home,login", "authenticated", "secret", true, 2, false, false, 1},
+		{"all unauthenticated", "", "unauthenticated", "", false, len(allUnauth), false, false, 0},
+		{"duplicate keys", "login,login", "unauthenticated,unauthenticated", "", false, 1, false, false, 0},
+		{"unknown key", "missing", "unauthenticated", "", false, 0, false, true, 0},
+		{"wrong profile", "home", "unauthenticated", "", false, 0, false, true, 0},
+		{"invalid profile", "login", "unknown", "", false, 0, false, true, 0},
+		{"empty list member", "login,", "unauthenticated", "", false, 0, false, true, 0},
+		{"no fallback targets", "home", "authenticated,unauthenticated", "", false, 0, false, true, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checks := 0
+			pages, warning, err := selectCrawlPages(context.Background(), site, test.keys, test.profiles, test.cookie, func(_ context.Context, cookie string) error {
+				checks++
+				if cookie != test.cookie {
+					t.Fatal("authentication validator received unexpected cookie")
+				}
+				if !test.valid {
+					return fmt.Errorf("authentication unavailable")
+				}
+				return nil
+			})
+			if (err != nil) != test.wantError || len(pages) != test.wantCount ||
+				(warning != "") != test.wantWarning || checks != test.wantChecks {
+				t.Fatalf("selection: pages=%d warning=%q err=%v checks=%d", len(pages), warning, err, checks)
+			}
+			if test.wantWarning {
+				for _, page := range pages {
+					if page.AccessProfile != registry.Unauthenticated {
+						t.Fatalf("authenticated page included after failed validation: %#v", page)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestValidateAuthentication(t *testing.T) {
+	for _, test := range []struct {
+		name, cookie, body string
+		status             int
+		wantError          bool
+		wantRequests       int
+	}{
+		{"valid", "secret", `{"id":123,"name":"test"}`, http.StatusOK, false, 1},
+		{"missing", "", "", 0, true, 0},
+		{"invalid characters", "secret\r\nbad", "", 0, true, 0},
+		{"unauthorized", "secret", `{}`, http.StatusUnauthorized, true, 1},
+		{"invalid response", "secret", `{"id":0}`, http.StatusOK, true, 1},
+		{"redirect rejected", "secret", "", http.StatusFound, true, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			previous := crawlerhttp.Client().HTTPClient.Transport
+			requests := 0
+			crawlerhttp.Client().HTTPClient.Transport = testRoundTripper(func(request *http.Request) (*http.Response, error) {
+				requests++
+				if request.URL.String() != authenticatedUserURL || request.Header.Get("Cookie") != ".ROBLOSECURITY="+test.cookie {
+					t.Error("authentication request used an unexpected endpoint or cookie")
+				}
+				return &http.Response{
+					StatusCode: test.status, Request: request,
+					Header: http.Header{"Location": []string{"https://example.invalid/"}},
+					Body:   io.NopCloser(strings.NewReader(test.body)),
+				}, nil
+			})
+			defer func() { crawlerhttp.Client().HTTPClient.Transport = previous }()
+			err := ValidateAuthentication(context.Background(), test.cookie)
+			if (err != nil) != test.wantError || requests != test.wantRequests {
+				t.Fatalf("validation error=%v requests=%d", err, requests)
+			}
+			if err != nil && test.cookie != "" && strings.Contains(err.Error(), test.cookie) {
+				t.Fatal("validation error exposed the cookie")
+			}
+		})
+	}
+}
+
 func TestVerbosePageRunLogging(t *testing.T) {
 	command := exec.Command(os.Args[0], "-test.run=^TestVerbosePageRunLoggingHelper$", "-logtostderr=true", "-v=52")
 	command.Env = append(os.Environ(), "ARCHIVER_VERBOSE_PAGE_TEST=1")
@@ -562,6 +661,99 @@ func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 	}
 	if commits := strings.TrimSpace(string(gitTestOutput(t, archiveRoot, "rev-list", "--count", "HEAD"))); commits != fmt.Sprint(pageCount) {
 		t.Fatalf("concurrent page commit count = %q; want %d", commits, pageCount)
+	}
+}
+
+func TestRunPagesSharesAssetsWithinSecurityBoundaries(t *testing.T) {
+	t.Setenv("ROBLOX_AUTH_COOKIE", "secret-cookie")
+	pages := []registry.Page{
+		{Key: "a", URL: "https://www.roblox.com/a", AccessProfile: registry.Unauthenticated, Locale: "en"},
+		{Key: "b", URL: "https://www.roblox.com/b", AccessProfile: registry.Unauthenticated, Locale: "en"},
+		{Key: "c", URL: "https://www.roblox.com/c", AccessProfile: registry.Unauthenticated, Locale: "fr"},
+		{Key: "d", URL: "https://www.roblox.com/d", AccessProfile: registry.Authenticated, Locale: "en"},
+	}
+	site, err := registry.New(registry.Definition{
+		AllowedPageDomains:  []string{"www.roblox.com"},
+		AllowedAssetDomains: []string{"js.rbxcdn.com"},
+		Pages:               pages,
+	}, registry.PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bundleRequests, mapRequests atomic.Int32
+	previous := crawlerhttp.Client().HTTPClient.Transport
+	crawlerhttp.Client().HTTPClient.Transport = testRoundTripper(func(request *http.Request) (*http.Response, error) {
+		var body, contentType string
+		switch request.URL.Host {
+		case "www.roblox.com":
+			body = `<html><head><meta name="page-meta" data-internal-page-name="Home"><script src="https://js.rbxcdn.com/app.js"></script></head></html>`
+			contentType = "text/html"
+		case "js.rbxcdn.com":
+			if request.Header.Get("Cookie") != "" {
+				t.Error("authentication cookie sent to asset CDN")
+			}
+			if request.URL.Path == "/app.js" {
+				bundleRequests.Add(1)
+				body = "//# sourceMappingURL=app.js.map"
+				contentType = "application/javascript"
+			} else {
+				mapRequests.Add(1)
+				body = `{"version":3,"sources":["src/test.ts"],"sourcesContent":["content"],"mappings":""}`
+				contentType = "application/json"
+			}
+		default:
+			t.Errorf("unexpected request host %q", request.URL.Host)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK, Request: request,
+			Header: http.Header{"Content-Type": []string{contentType}},
+			Body:   io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})
+	defer func() { crawlerhttp.Client().HTTPClient.Transport = previous }()
+	root := t.TempDir()
+	for batch := int32(1); batch <= 2; batch++ {
+		if err := RunPagesWithOptions(context.Background(), site, pages, root, RunOptions{}, 4); err != nil {
+			t.Fatal(err)
+		}
+		if bundleRequests.Load() != 3*batch || mapRequests.Load() != 3*batch {
+			t.Fatalf("batch %d: bundle requests=%d map requests=%d; want %d each", batch, bundleRequests.Load(), mapRequests.Load(), 3*batch)
+		}
+		for _, page := range pages {
+			state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+			if err != nil || state == nil {
+				t.Fatalf("state for %s/%s = %#v, %v", page.Key, page.AccessProfile, state, err)
+			}
+			metadata := readSnapshotMetadataForCrawl(t, root, state.LastSuccessfulCrawlID)
+			if len(metadata.Bundles) != 1 || metadata.SourceTreeStatus != "complete" {
+				t.Fatalf("page %s capture = %#v", page.Key, metadata)
+			}
+		}
+	}
+}
+
+func TestSharedAssetFetchRespectsValidatorsAndDoesNotCacheFailures(t *testing.T) {
+	shared := newSharedAssetFetches()
+	var calls int
+	fetch := func(status string) func() assetFlightResult {
+		return func() assetFlightResult {
+			calls++
+			return assetFlightResult{resource: fetchedResource{Status: status}}
+		}
+	}
+	headers := make(http.Header)
+	headers.Set("If-None-Match", `"first"`)
+	first := sharedAssetKey("https://cdn.example/a.js", registry.Unauthenticated, "", headers, 100)
+	headers.Set("If-None-Match", `"second"`)
+	second := sharedAssetKey("https://cdn.example/a.js", registry.Unauthenticated, "", headers, 100)
+	if result := shared.fetch(context.Background(), first, fetch("not_modified")); result.resource.Status != "not_modified" {
+		t.Fatal("first conditional request did not succeed")
+	}
+	shared.fetch(context.Background(), first, fetch("failed"))
+	shared.fetch(context.Background(), second, fetch("failed"))
+	shared.fetch(context.Background(), second, fetch("archived"))
+	if calls != 3 {
+		t.Fatalf("fetch calls = %d; want separate validators, a cache hit, and a retry after failure", calls)
 	}
 }
 
