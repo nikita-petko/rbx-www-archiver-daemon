@@ -181,23 +181,26 @@ func TestCrawlSummaryLogging(t *testing.T) {
 	const script = "//# sourceMappingURL=/app.js.map?token=query-secret\n"
 	const sourceMap = `{"version":3,"sources":["app.js"],"sourcesContent":["hello"]}`
 	for _, test := range []struct {
-		name string
-		want []string
+		name                string
+		want                []string
+		responses, failures int
 	}{
 		{"success", []string{
 			"Result:       success", "2 selected | 2 started | 2 succeeded | 0 failed | 0 canceled | 0 not started",
+			`Page response: "test-page" (profile="unauthenticated"; HTTP 200)`,
+			`Page response: "second" (profile="unauthenticated"; HTTP 200)`,
 			"Snapshots:    2 published | 0 incomplete", "Changes:      2 initial",
 			"Bundles:      2 references | 2 observed | 2 available",
 			"Source maps:  2 observed | 2 parsed | 0 unparsed | 2 source observations",
 			fmt.Sprintf("Asset I/O:    2 fetches | %d B read", len(script)+len(sourceMap)),
 			fmt.Sprintf("Page budgets: 4 requests | %d B accounted", 2*(len(script)+len(sourceMap))),
 			fmt.Sprintf("bundles %d B | maps %d B | sources 10 B", 2*len(script), 2*len(sourceMap)),
-		}},
-		{"failure", []string{"Result:       failed", "2 selected | 2 started | 0 succeeded | 2 failed | 0 canceled | 0 not started", "1 2xx | 0 3xx | 1 4xx", "Snapshots:    1 published | 1 incomplete", "Source maps:  1 observed | 0 parsed | 1 unparsed"}},
-		{"canceled", []string{"Result:       canceled", "2 selected | 1 started | 0 succeeded | 0 failed | 1 canceled | 1 not started"}},
-		{"single", []string{"Result:       success", "1 selected | 1 started | 1 succeeded | 0 failed | 0 canceled | 0 not started", "Asset I/O:    2 fetches"}},
-		{"failure-record", []string{"Result:       failed", "1 selected | 1 started | 0 succeeded | 1 failed", "1 failure record write failures"}},
-		{"invalid-layout", []string{"Result:       failed | layout: invalid", "1 selected | 1 started | 0 succeeded | 1 failed", "Asset I/O:    0 fetches"}},
+		}, 2, 0},
+		{"failure", []string{"Result:       failed", "2 selected | 2 started | 0 succeeded | 2 failed | 0 canceled | 0 not started", `Page response: "test-page" (profile="unauthenticated"; HTTP 200)`, `Page response: "second" (profile="unauthenticated"; HTTP 403)`, "1 2xx | 0 3xx | 1 4xx", "Snapshots:    1 published | 1 incomplete", "Source maps:  1 observed | 0 parsed | 1 unparsed"}, 2, 0},
+		{"canceled", []string{"Result:       canceled", "2 selected | 1 started | 0 succeeded | 0 failed | 1 canceled | 1 not started", `Page request failed: "test-page" (profile="unauthenticated"; no HTTP response)`}, 0, 1},
+		{"single", []string{"Result:       success", "1 selected | 1 started | 1 succeeded | 0 failed | 0 canceled | 0 not started", "Asset I/O:    2 fetches"}, 1, 0},
+		{"failure-record", []string{"Result:       failed", "1 selected | 1 started | 0 succeeded | 1 failed", "1 failure record write failures"}, 0, 0},
+		{"invalid-layout", []string{"Result:       failed | layout: invalid", "1 selected | 1 started | 0 succeeded | 1 failed", "Asset I/O:    0 fetches"}, 0, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			command := exec.Command(os.Args[0], "-test.run=^TestCrawlSummaryLoggingHelper$", "-logtostderr=true")
@@ -209,6 +212,9 @@ func TestCrawlSummaryLogging(t *testing.T) {
 			logs := string(output)
 			if strings.Count(logs, "Crawl summary\n") != 1 {
 				t.Errorf("expected exactly one summary: %s", logs)
+			}
+			if strings.Count(logs, "Page response:") != test.responses || strings.Count(logs, "Page request failed:") != test.failures {
+				t.Errorf("unexpected page response logs: %s", logs)
 			}
 			for _, expected := range test.want {
 				if !strings.Contains(logs, expected) {

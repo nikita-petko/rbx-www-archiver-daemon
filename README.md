@@ -132,6 +132,8 @@ Identical asset requests are coalesced and successful results are reused within
 each batch, with access profile, locale, credentials, redirect policy,
 validators, and response limit kept separate. The shared cache holds at most
 1,024 entries and 50 MiB; each page still applies its own capture limits.
+Each page response is logged to the console with its registry key, profile,
+and HTTP status; requests that fail before a response are logged separately.
 At the end of each batch, default-level logs summarize elapsed time (including
 profile selection and authentication), page outcomes and identities, HTTP
 responses, snapshots and changes, asset and source-map outcomes, truncation,

@@ -257,11 +257,12 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		},
 	)
 	if err != nil {
+		glog.Warningf("Page request failed: %q (profile=%q; no HTTP response)", page.Key, page.AccessProfile)
 		return fmt.Errorf("fetch page %q: %w", page.Key, err)
 	}
 	defer response.Body.Close()
 	stats.httpStatus = response.StatusCode
-	glog.V(51).Infof("Page response page=%q profile=%s status=%d", page.Key, page.AccessProfile, response.StatusCode)
+	glog.Infof("Page response: %q (profile=%q; HTTP %d)", page.Key, page.AccessProfile, response.StatusCode)
 
 	if response.StatusCode != nethttp.StatusOK {
 		if location := response.Header.Get("Location"); location != "" {
