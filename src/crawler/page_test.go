@@ -776,8 +776,17 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
 	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
 	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
-	for _, mode := range []archive.LayoutMode{archive.LayoutHistorical, archive.LayoutGit} {
-		t.Run(string(mode), func(t *testing.T) {
+	for _, test := range []struct {
+		mode       archive.LayoutMode
+		sourceMode archive.SourceLayoutMode
+	}{
+		{archive.LayoutHistorical, archive.SourceLayoutDefault},
+		{archive.LayoutGit, archive.SourceLayoutDefault},
+		{archive.LayoutHistorical, archive.SourceLayoutSourcesOnly},
+		{archive.LayoutGit, archive.SourceLayoutSourcesOnly},
+	} {
+		t.Run(string(test.mode)+"/"+string(test.sourceMode), func(t *testing.T) {
+			mode := test.mode
 			var version atomic.Int32
 			version.Store(1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -810,7 +819,10 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 				t.Fatal(err)
 			}
 			root := t.TempDir()
-			options := RunOptions{LayoutMode: mode, GitIntegrationEnabled: mode == archive.LayoutGit}
+			options := RunOptions{LayoutMode: mode, SourceLayout: test.sourceMode, GitIntegrationEnabled: mode == archive.LayoutGit}
+			if mode == archive.LayoutGit && test.sourceMode == archive.SourceLayoutSourcesOnly {
+				options.SourceLayout = archive.SourceLayoutDefault
+			}
 			if err := RunPagesWithOptions(context.Background(), site, pages, root, options, 2); err != nil {
 				t.Fatal(err)
 			}
@@ -823,6 +835,7 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 				t.Fatal(err)
 			}
 			version.Store(2)
+			options.SourceLayout = test.sourceMode
 			if err := RunPageWithOptions(context.Background(), site, pages[0], root, options); err != nil {
 				t.Fatal(err)
 			}
@@ -831,34 +844,78 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 				t.Fatal(err)
 			}
 			metadata := readSnapshotMetadataForCrawl(t, root, state.LastSuccessfulCrawlID)
-			index, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(metadata.SourceTreePath), "metadata.json"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var entries []archive.RecoveredSourceMetadata
-			if err := json.Unmarshal(index, &entries); err != nil {
-				t.Fatal(err)
-			}
-			counts := make(map[string]int)
-			for _, entry := range entries {
-				counts[entry.SourcePath]++
-				if len(entry.Provenance) == 0 || entry.Provenance[0].RegistryKey == "" {
-					t.Errorf("missing page provenance: %#v", entry)
+			sourceRoot := filepath.Join(root, filepath.FromSlash(metadata.SourceTreePath))
+			if test.sourceMode == archive.SourceLayoutSourcesOnly {
+				if _, err := os.Stat(filepath.Join(sourceRoot, "metadata.json")); !os.IsNotExist(err) {
+					t.Fatalf("sources-only tree contains metadata: %v", err)
 				}
-			}
-			if counts["src/shared.ts"] != 2 || counts["src/b.ts"] != 1 || counts["src/a.ts"] != 0 {
-				t.Fatalf("combined source paths = %#v", counts)
+				matches, err := filepath.Glob(filepath.Join(sourceRoot, "src", "shared*.ts"))
+				if err != nil || len(matches) != 2 {
+					t.Fatalf("source versions = %v, %v", matches, err)
+				}
+				contents := make(map[string]bool)
+				for _, match := range matches {
+					data, err := os.ReadFile(match)
+					if err != nil {
+						t.Fatal(err)
+					}
+					contents[string(data)] = true
+				}
+				if !contents["shared"] || !contents["changed"] {
+					t.Fatalf("source contents = %v", contents)
+				}
+				if data, err := os.ReadFile(filepath.Join(sourceRoot, "src", "b.ts")); err != nil || string(data) != "b" {
+					t.Fatalf("other page source = %q, %v", data, err)
+				}
+				if _, err := os.Stat(filepath.Join(sourceRoot, "src", "a.ts")); !os.IsNotExist(err) {
+					t.Fatalf("obsolete source still exists: %v", err)
+				}
+			} else {
+				index, err := os.ReadFile(filepath.Join(sourceRoot, "metadata.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var entries []archive.RecoveredSourceMetadata
+				if err := json.Unmarshal(index, &entries); err != nil {
+					t.Fatal(err)
+				}
+				counts := make(map[string]int)
+				for _, entry := range entries {
+					counts[entry.SourcePath]++
+					if len(entry.Provenance) == 0 || entry.Provenance[0].RegistryKey == "" {
+						t.Errorf("missing page provenance: %#v", entry)
+					}
+				}
+				if counts["src/shared.ts"] != 2 || counts["src/b.ts"] != 1 || counts["src/a.ts"] != 0 {
+					t.Fatalf("combined source paths = %#v", counts)
+				}
 			}
 			if mode == archive.LayoutHistorical {
 				foundPrevious := false
 				for _, crawlID := range []string{stateA.LastSuccessfulCrawlID, stateB.LastSuccessfulCrawlID} {
-					base := filepath.Join(root, "sources", crawlID, "files", "src")
+					base := filepath.Join(root, "sources", crawlID)
+					if test.sourceMode == archive.SourceLayoutDefault {
+						base = filepath.Join(base, "files")
+					}
+					base = filepath.Join(base, "src")
 					a, aErr := os.ReadFile(filepath.Join(base, "a.ts"))
 					b, bErr := os.ReadFile(filepath.Join(base, "b.ts"))
 					foundPrevious = foundPrevious || (aErr == nil && bErr == nil && string(a) == "a" && string(b) == "b")
 				}
 				if !foundPrevious {
 					t.Fatal("previous combined source tree was not preserved")
+				}
+			}
+			if mode == archive.LayoutGit && test.sourceMode == archive.SourceLayoutSourcesOnly {
+				options.SourceLayout = archive.SourceLayoutDefault
+				if err := RunPageWithOptions(context.Background(), site, pages[0], root, options); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Join(sourceRoot, "metadata.json")); err != nil {
+					t.Fatalf("switching back to default did not restore metadata: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(sourceRoot, "src")); !os.IsNotExist(err) {
+					t.Fatalf("sources-only files remain after switching layouts: %v", err)
 				}
 			}
 		})
@@ -887,6 +944,26 @@ func TestRunPageValidatesGitHubConfigurationBeforeFetching(t *testing.T) {
 	select {
 	case <-requests:
 		t.Fatal("page was fetched despite invalid GitHub configuration")
+	default:
+	}
+}
+
+func TestRunPageRejectsInvalidSourceLayoutBeforeFetching(t *testing.T) {
+	requests := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	if err := RunPageWithOptions(context.Background(), site, page, t.TempDir(), RunOptions{
+		SourceLayout: "invalid",
+	}); err == nil || !strings.Contains(err.Error(), "invalid source layout") {
+		t.Fatalf("invalid source layout error = %v", err)
+	}
+	select {
+	case <-requests:
+		t.Fatal("invalid source layout triggered a page request")
 	default:
 	}
 }

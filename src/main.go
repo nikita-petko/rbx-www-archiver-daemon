@@ -51,6 +51,10 @@ func main() {
 	if err := mode.Validate(); err != nil {
 		glog.Fatalf("Invalid archive layout: %v", err)
 	}
+	sourceMode := archive.SourceLayoutMode(*flags.SourceLayout)
+	if err := sourceMode.Validate(); err != nil {
+		glog.Fatalf("Invalid source layout: %v", err)
+	}
 	work := func(ctx context.Context) error {
 		started := time.Now()
 		pages, warning, err := crawler.SelectCrawlPages(ctx, pageRegistry, *flags.PageKeys, *flags.AccessProfiles, os.Getenv("ROBLOX_AUTH_COOKIE"))
@@ -66,6 +70,7 @@ func main() {
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
 			LayoutMode:               mode,
+			SourceLayout:             sourceMode,
 			Limits: crawler.CrawlLimits{
 				MaxAssetsPerRun:            *flags.MaxAssetsPerRun,
 				MaxBundleReferencesPerPage: *flags.MaxBundleReferencesPerPage,

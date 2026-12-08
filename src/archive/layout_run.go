@@ -29,7 +29,14 @@ type PreparedLayoutRun struct {
 }
 
 func PrepareLayoutRun(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool) (_ *PreparedLayoutRun, err error) {
+	return PrepareLayoutRunWithSourceLayout(root, mode, metadata, rawHTML, sources, previous, complete, SourceLayoutDefault)
+}
+
+func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool, sourceMode SourceLayoutMode) (_ *PreparedLayoutRun, err error) {
 	if err := mode.Validate(); err != nil {
+		return nil, err
+	}
+	if err := sourceMode.Validate(); err != nil {
 		return nil, err
 	}
 	root, err = filepath.Abs(root)
@@ -101,7 +108,7 @@ func PrepareLayoutRun(root string, mode LayoutMode, metadata PageMetadata, rawHT
 			return nil, err
 		}
 		sourcePath := layoutSourcesPath(mode, metadata.CrawlID)
-		stagedSources, err := writeSourcesAt(staging, sourcePath, combined)
+		stagedSources, err := writeSourcesAt(staging, sourcePath, combined, sourceMode)
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +141,7 @@ func PrepareLayoutRun(root string, mode LayoutMode, metadata PageMetadata, rawHT
 			sources[i].AccessProfile = metadata.AccessProfile
 		}
 		sourcePath := filepath.Join("failures", "artifacts", safeSegment(metadata.CrawlID), "sources")
-		stagedSources, err := writeSourcesAt(staging, sourcePath, sources)
+		stagedSources, err := writeSourcesAt(staging, sourcePath, sources, sourceMode)
 		if err != nil {
 			return nil, err
 		}

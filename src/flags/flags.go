@@ -48,6 +48,9 @@ var (
 	// ArchiveLayout selects historical or stable Git-oriented filesystem paths.
 	ArchiveLayout = flag.String("archive-layout", "historical", "Archive layout: historical or git. (environment variable: ARCHIVE_LAYOUT)")
 
+	// SourceLayout selects the combined source tree format.
+	SourceLayout = flag.String("source-layout", "default", "Source layout: default or sources-only. (environment variable: SOURCE_LAYOUT)")
+
 	// ArchiveRoot is the directory where page artifacts are written.
 	ArchiveRoot = flag.String("archive-root", "archive", "Path to the archive root. (environment variable: ARCHIVE_ROOT)")
 
@@ -107,6 +110,7 @@ const FlagsUsageString string = `
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]
 	[--archive-layout[=historical]]
+	[--source-layout[=default]]
 	[--github-integration-enabled[=false]] [--github-remote-url[=]] [--github-username[=]] [--github-ssh-key-path[=]]
 	[--cache-path[=]] [--clear-cache[=false]]
 	[--url[=]] [--asset-prefix-override[=]] [--build-id-override[=]] [--fetch-mode[=pages]]

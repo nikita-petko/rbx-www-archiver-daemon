@@ -1,9 +1,13 @@
 package archive
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -46,6 +50,106 @@ func TestWriteSourcesDeduplicatesIdenticalContentAndRetainsConflicts(t *testing.
 		if string(content) != "same" && string(content) != "different" {
 			t.Errorf("unexpected archived content %q", content)
 		}
+	}
+}
+
+func TestSourcesOnlyRetainsDistinctFilesWithoutMetadata(t *testing.T) {
+	first, second := "same", "different"
+	hash := func(content string) string {
+		sum := sha256.Sum256([]byte(content))
+		return hex.EncodeToString(sum[:])
+	}
+	if hash(first) > hash(second) {
+		first, second = second, first
+	}
+	secondHash := hash(second)
+	nodeHash := hash("node file")
+	sources := []RecoveredSource{
+		{Path: "src/shared.ts", Content: first},
+		{Path: "src/shared.ts", Content: first},
+		{Path: "src/shared.ts", Content: second},
+		{Path: "src/shared." + secondHash[:8] + ".ts", Content: "existing name"},
+		{Path: "src/node", Content: "node file"},
+		{Path: "src/node/child.ts", Content: "child"},
+		{Path: "metadata.json", Content: "actual source"},
+	}
+	want := map[string]string{
+		"src/shared.ts":                         first,
+		"src/shared." + secondHash[:12] + ".ts": second,
+		"src/shared." + secondHash[:8] + ".ts":  "existing name",
+		"src/node." + nodeHash[:8]:              "node file",
+		"src/node/child.ts":                     "child",
+		"metadata.json":                         "actual source",
+	}
+	readTree := func(sources []RecoveredSource) map[string]string {
+		t.Helper()
+		tree, err := writeSourcesAt(t.TempDir(), "sources/current", sources, SourceLayoutSourcesOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]string)
+		err = filepath.WalkDir(tree, func(file string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			relative, err := filepath.Rel(tree, file)
+			if err != nil {
+				return err
+			}
+			content, err := os.ReadFile(file)
+			if err != nil {
+				return err
+			}
+			got[filepath.ToSlash(relative)] = string(content)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := readTree(sources); !reflect.DeepEqual(got, want) {
+		t.Fatalf("sources-only files = %#v; want %#v", got, want)
+	}
+	slices.Reverse(sources)
+	if got := readTree(sources); !reflect.DeepEqual(got, want) {
+		t.Fatalf("source ordering changed output: %#v; want %#v", got, want)
+	}
+}
+
+func TestSourcesOnlyPreservesIncompleteArtifacts(t *testing.T) {
+	for _, mode := range []LayoutMode{LayoutHistorical, LayoutGit} {
+		t.Run(string(mode), func(t *testing.T) {
+			root := t.TempDir()
+			metadata := PageMetadata{
+				CrawlID: "run", RegistryKey: "page", AccessProfile: "unauthenticated",
+				IdentityClassification: IdentityMisc, SourceTreeStatus: "partial",
+			}
+			prepared, err := PrepareLayoutRunWithSourceLayout(root, mode, metadata, []byte("<html></html>"),
+				[]RecoveredSource{{Path: "src/partial.ts", Content: "partial"}}, nil, false, SourceLayoutSourcesOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := prepared.Publish(); err != nil {
+				t.Fatal(err)
+			}
+			if err := prepared.Finish(true); err != nil {
+				t.Fatal(err)
+			}
+			tree := filepath.Join(root, filepath.FromSlash(prepared.Metadata.SourceTreePath))
+			if content, err := os.ReadFile(filepath.Join(tree, "src", "partial.ts")); err != nil || string(content) != "partial" {
+				t.Fatalf("partial source = %q, %v", content, err)
+			}
+			if _, err := os.Stat(filepath.Join(tree, "metadata.json")); !os.IsNotExist(err) {
+				t.Fatalf("partial source tree contains metadata: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "sources")); !os.IsNotExist(err) {
+				t.Fatalf("incomplete crawl updated combined source tree: %v", err)
+			}
+		})
 	}
 }
 

@@ -22,6 +22,20 @@ type RecoveredSource struct {
 	AccessProfile string
 }
 
+type SourceLayoutMode string
+
+const (
+	SourceLayoutDefault     SourceLayoutMode = "default"
+	SourceLayoutSourcesOnly SourceLayoutMode = "sources-only"
+)
+
+func (mode SourceLayoutMode) Validate() error {
+	if mode != "" && mode != SourceLayoutDefault && mode != SourceLayoutSourcesOnly {
+		return fmt.Errorf("invalid source layout %q: expected default or sources-only", mode)
+	}
+	return nil
+}
+
 type SourceProvenance struct {
 	SourceMapURL  string `json:"source_map_url"`
 	BundleURL     string `json:"bundle_url"`
@@ -54,10 +68,13 @@ func WriteSources(root, registryKey, accessProfile, crawlID string, sources []Re
 	if strings.TrimSpace(root) == "" || registryKey == "" || accessProfile == "" || crawlID == "" {
 		return "", fmt.Errorf("archive root, registry key, access profile, and crawl ID are required")
 	}
-	return writeSourcesAt(root, filepath.Join("sources", safeSegment(registryKey), safeSegment(accessProfile), safeSegment(crawlID)), sources)
+	return writeSourcesAt(root, filepath.Join("sources", safeSegment(registryKey), safeSegment(accessProfile), safeSegment(crawlID)), sources, SourceLayoutDefault)
 }
 
-func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource) (string, error) {
+func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource, mode SourceLayoutMode) (string, error) {
+	if err := mode.Validate(); err != nil {
+		return "", err
+	}
 	groups := make(map[string]map[string]*recoveredSourceGroup)
 	for _, source := range sources {
 		canonicalPath := canonicalSourcePath(source.Path)
@@ -113,6 +130,16 @@ func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource) (str
 		paths = append(paths, sourcePath)
 	}
 	sort.Strings(paths)
+	reserved := make(map[string]bool, len(paths))
+	directories := make(map[string]bool)
+	if mode == SourceLayoutSourcesOnly {
+		for _, sourcePath := range paths {
+			reserved[sourcePath] = true
+			for parent := path.Dir(sourcePath); parent != "."; parent = path.Dir(parent) {
+				directories[parent] = true
+			}
+		}
+	}
 	metadata := make([]RecoveredSourceMetadata, 0)
 	for _, sourcePath := range paths {
 		versions := groups[sourcePath]
@@ -121,10 +148,17 @@ func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource) (str
 			digests = append(digests, digest)
 		}
 		sort.Strings(digests)
-		for _, digest := range digests {
+		for index, digest := range digests {
 			group := versions[digest]
 			relativePath := filepath.Join("files", filepath.FromSlash(sourcePath))
-			if len(versions) > 1 {
+			if mode == SourceLayoutSourcesOnly {
+				name := sourcePath
+				if index != 0 || directories[name] {
+					name = sourceConflictPath(sourcePath, digest, reserved, directories)
+				}
+				reserved[name] = true
+				relativePath = filepath.FromSlash(name)
+			} else if len(versions) > 1 {
 				relativePath = filepath.Join(
 					"conflicts",
 					filepath.FromSlash(sourcePath),
@@ -135,22 +169,46 @@ func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource) (str
 			if err := writeSyncedFile(filepath.Join(staging, relativePath), group.content); err != nil {
 				return "", fmt.Errorf("write recovered source %q: %w", sourcePath, err)
 			}
-			metadata = append(metadata, recoveredSourceMetadata(group))
+			if mode != SourceLayoutSourcesOnly {
+				metadata = append(metadata, recoveredSourceMetadata(group))
+			}
 		}
 	}
 
-	index, err := json.MarshalIndent(metadata, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("encode recovered-source metadata: %w", err)
-	}
-	index = append(index, '\n')
-	if err := writeSyncedFile(filepath.Join(staging, "metadata.json"), index); err != nil {
-		return "", fmt.Errorf("write recovered-source metadata: %w", err)
+	if mode != SourceLayoutSourcesOnly {
+		index, err := json.MarshalIndent(metadata, "", "  ")
+		if err != nil {
+			return "", fmt.Errorf("encode recovered-source metadata: %w", err)
+		}
+		index = append(index, '\n')
+		if err := writeSyncedFile(filepath.Join(staging, "metadata.json"), index); err != nil {
+			return "", fmt.Errorf("write recovered-source metadata: %w", err)
+		}
 	}
 	if err := os.Rename(staging, target); err != nil {
 		return "", fmt.Errorf("publish recovered-source tree: %w", err)
 	}
 	return target, nil
+}
+
+func sourceConflictPath(sourcePath, digest string, reserved, directories map[string]bool) string {
+	extension := path.Ext(sourcePath)
+	stem := strings.TrimSuffix(sourcePath, extension)
+	if stem == "" || strings.HasSuffix(stem, "/") {
+		stem, extension = sourcePath, ""
+	}
+	for length := 8; length <= len(digest); length += 4 {
+		candidate := stem + "." + digest[:length] + extension
+		if !reserved[candidate] && !directories[candidate] {
+			return candidate
+		}
+	}
+	for suffix := 1; ; suffix++ {
+		candidate := fmt.Sprintf("%s.%s.%d%s", stem, digest, suffix, extension)
+		if !reserved[candidate] && !directories[candidate] {
+			return candidate
+		}
+	}
 }
 
 func canonicalSourcePath(sourcePath string) string {

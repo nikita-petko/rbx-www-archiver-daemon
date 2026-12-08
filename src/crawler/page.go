@@ -35,6 +35,7 @@ type RunOptions struct {
 	GitHubConfig             archive.GitHubConfig
 	Limits                   CrawlLimits
 	LayoutMode               archive.LayoutMode
+	SourceLayout             archive.SourceLayoutMode
 	StartedAt                time.Time
 }
 
@@ -180,6 +181,9 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		mode = archive.LayoutHistorical
 	}
 	if err := mode.Validate(); err != nil {
+		return err
+	}
+	if err := options.SourceLayout.Validate(); err != nil {
 		return err
 	}
 	if options.GitHubIntegrationEnabled {
@@ -377,7 +381,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return fmt.Errorf("lock archive publication: %w", err)
 	}
 	defer publicationUnlock()
-	prepared, err := archive.PrepareLayoutRun(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete)
+	prepared, err := archive.PrepareLayoutRunWithSourceLayout(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete, options.SourceLayout)
 	if err != nil {
 		return fmt.Errorf("prepare page archive: %w", err)
 	}

@@ -174,6 +174,18 @@ distinct conflicting contents and page provenance. Contributions are stored
 under `state/source-contributions/`; existing legacy snapshots can supply
 earlier contributions without being modified.
 
+`--source-layout` / `SOURCE_LAYOUT` selects the combined source-tree format
+independently of the archive layout. `default` retains the `files/`,
+`conflicts/`, and `metadata.json` structure with provenance. `sources-only`
+writes only source files at their recovered paths, deduplicating identical
+contents at each path. Distinct contents for the same path are kept alongside
+the original as, for example, `file.<short-sha256>.ts`. The un-suffixed
+version is selected deterministically by content hash, so it can change when
+the set of versions changes. Hashes are lengthened if needed to avoid path
+collisions; file/directory conflicts also require a suffixed filename. Sources
+are still combined from the latest successful contribution of each page/profile,
+not every historical crawl, and provenance remains in the contribution state.
+
 Incomplete runs do not update successful state or the combined source tree;
 Git-layout incomplete artifacts are written under `failures/artifacts/`.
 Git integration refuses to overwrite uncommitted or ignored changes in paths
