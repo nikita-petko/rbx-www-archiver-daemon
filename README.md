@@ -123,6 +123,8 @@ registry entry. Set both `--page-key` and `--access-profile` (or `PAGE_KEY` and
 Failed attempts are recorded as JSON under `failures/`; with a Git-managed
 archive, these records are kept in `.git/archiver-run-failures/`. They never
 advance the last-success state.
+Recursive bundle discovery is limited to eight nested levels; deeper
+references are recorded as skipped rather than fetched.
 
 ```sh
 go run -mod=vendor main.go \

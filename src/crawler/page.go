@@ -39,6 +39,7 @@ const (
 	maxAssetResponseBytes      = 10 << 20
 	maxAssetRunBytes           = 50 << 20
 	maxAssetsPerRun            = 100
+	maxBundleRecursionDepth    = 8
 	maxBundleReferencesPerPage = 100
 )
 
@@ -477,6 +478,7 @@ type bundleWorkItem struct {
 	reference        archive.BundleReference
 	referringPages   []string
 	referringBundles []string
+	depth            int
 }
 
 type sourceMapResult struct {
@@ -569,6 +571,16 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		if page.AccessProfile == registry.Authenticated && parsedURL.Scheme != "https" {
 			bundleMetadata.FetchStatus = "rejected"
 			bundleMetadata.FetchError = "authenticated profile requires HTTPS bundles"
+			processed[item.reference.URL] = len(bundles)
+			bundles = append(bundles, bundleMetadata)
+			sourceMapReferences = append(sourceMapReferences, nil)
+			continue
+		}
+		if item.depth > maxBundleRecursionDepth {
+			bundleMetadata.FetchStatus = "skipped"
+			bundleMetadata.FetchError = "maximum recursive bundle depth reached"
+			bundleMetadata.SourceMapStatus = "not_scanned"
+			truncated = true
 			processed[item.reference.URL] = len(bundles)
 			bundles = append(bundles, bundleMetadata)
 			sourceMapReferences = append(sourceMapReferences, nil)
@@ -679,6 +691,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				addReference(bundleWorkItem{
 					reference:        reference,
 					referringBundles: []string{item.reference.URL},
+					depth:            item.depth + 1,
 				})
 			}
 		}

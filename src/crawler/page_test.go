@@ -583,6 +583,55 @@ func TestRunPageRecursivelyArchivesBundlesSourceMapsAndRecoveredSources(t *testi
 	}
 }
 
+func TestRunPageBoundsRecursiveBundleDepth(t *testing.T) {
+	var bundleRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><page-meta data-internal-page-name="Home"></page-meta><script src="/entry.js"></script></head></html>`))
+			return
+		}
+		bundleRequests.Add(1)
+		w.Header().Set("Content-Type", "application/javascript")
+		if r.URL.Path == "/entry.js" {
+			_, _ = w.Write([]byte("import('/bundle-1.js');"))
+			return
+		}
+		var index int
+		if _, err := fmt.Sscanf(r.URL.Path, "/bundle-%d.js", &index); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if index <= maxBundleRecursionDepth {
+			fmt.Fprintf(w, "import('/bundle-%d.js');", index+1)
+		}
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err == nil ||
+		!strings.Contains(err.Error(), "incomplete bundle or source-map capture") {
+		t.Fatalf("RunPage() error = %v; want bounded partial-capture result", err)
+	}
+
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if len(metadata.Bundles) != maxBundleRecursionDepth+2 {
+		t.Fatalf("bundle observations = %d; want %d including the depth-limited reference", len(metadata.Bundles), maxBundleRecursionDepth+2)
+	}
+	lastBundle := metadata.Bundles[len(metadata.Bundles)-1]
+	if lastBundle.FetchStatus != "skipped" || !strings.Contains(lastBundle.FetchError, "maximum recursive bundle depth") {
+		t.Fatalf("depth-limited bundle metadata = %#v", lastBundle)
+	}
+	if got := bundleRequests.Load(); got != maxBundleRecursionDepth+1 {
+		t.Fatalf("bundle requests = %d; want %d", got, maxBundleRecursionDepth+1)
+	}
+	state, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+	if err != nil || state != nil {
+		t.Fatalf("page state after depth-limited capture = %#v, %v; want no successful state", state, err)
+	}
+}
+
 func TestRunPageUsesBundleValidatorAndArchives304BodyFromPriorObservation(t *testing.T) {
 	requestCount := 0
 	var requestMu sync.Mutex
