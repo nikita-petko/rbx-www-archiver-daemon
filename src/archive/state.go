@@ -98,8 +98,7 @@ func ReadPageState(root, registryKey, accessProfile string) (*PageState, error) 
 }
 
 func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (PageChangeSignals, PageState) {
-	pageDigest := sha256.Sum256(rawHTML)
-	pageDigestHex := hex.EncodeToString(pageDigest[:])
+	pageDigestHex := canonicalPageDigest(rawHTML)
 	current := PageState{
 		SchemaVersion:            pageStateSchemaVersion,
 		RegistryKey:              metadata.RegistryKey,

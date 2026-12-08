@@ -118,6 +118,26 @@ func TestPageStateIncludesSourceMapDigestsInAssetChanges(t *testing.T) {
 	}
 }
 
+func TestPageChangeComparisonPreservesInlineScriptAndWhitespace(t *testing.T) {
+	firstHTML := []byte("<html><script>window.value = 1;</script><body> page</body></html>")
+	secondHTML := []byte("<html><script>window.value = 2;</script><body>page</body></html>")
+	first := PageMetadata{
+		CrawlID:             "run-1",
+		CrawledAt:           time.Date(2026, 12, 7, 23, 0, 0, 0, time.UTC),
+		RegistryKey:         "home",
+		AccessProfile:       "unauthenticated",
+		BundleCaptureStatus: "complete",
+	}
+	_, previous := ComparePage(nil, first, firstHTML)
+	second := first
+	second.CrawlID = "run-2"
+	second.CrawledAt = first.CrawledAt.Add(time.Minute)
+	signals, _ := ComparePage(&previous, second, secondHTML)
+	if !isTrue(signals.PageContentChanged) || !isTrue(signals.Changed) {
+		t.Fatalf("inline-script change signals = %#v", signals)
+	}
+}
+
 func TestReadPageStateMigratesVersionTwoWithoutBundleValidators(t *testing.T) {
 	root := t.TempDir()
 	statePath := pageStatePath(root, "home", "unauthenticated")

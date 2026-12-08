@@ -13,6 +13,7 @@ import (
 )
 
 const pageMetadataSchemaVersion = 5
+const pageNormalizationPolicyVersion = "raw-v1"
 
 const (
 	IdentityControl  = "control"
@@ -101,10 +102,8 @@ func WritePage(root string, metadata PageMetadata, rawHTML []byte, assets ...Mis
 	digest := sha256.Sum256(rawHTML)
 	metadata.SchemaVersion = pageMetadataSchemaVersion
 	metadata.RawHTMLSHA256 = hex.EncodeToString(digest[:])
-	metadata.CanonicalPageSHA256 = metadata.RawHTMLSHA256
-	if metadata.NormalizationPolicyVersion == "" {
-		metadata.NormalizationPolicyVersion = "raw-v1"
-	}
+	metadata.CanonicalPageSHA256 = canonicalPageDigest(rawHTML)
+	metadata.NormalizationPolicyVersion = pageNormalizationPolicyVersion
 	metadata.MiscAssets = make([]MiscAsset, len(assets))
 	copy(metadata.MiscAssets, assets)
 
@@ -216,6 +215,13 @@ func WritePage(root string, metadata PageMetadata, rawHTML []byte, assets ...Mis
 	}
 
 	return target, nil
+}
+
+func canonicalPageDigest(rawHTML []byte) string {
+	// No volatile field is confirmed safe to ignore, so raw-v1 preserves every byte.
+	canonicalHTML := append([]byte(nil), rawHTML...)
+	digest := sha256.Sum256(canonicalHTML)
+	return hex.EncodeToString(digest[:])
 }
 
 func safeSegment(value string) string {
