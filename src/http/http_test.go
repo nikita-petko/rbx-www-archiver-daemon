@@ -2,13 +2,72 @@ package http
 
 import (
 	"context"
+	"fmt"
 	"io"
 	nethttp "net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestVerboseHTTPLogging(t *testing.T) {
+	for _, level := range []int{50, 53, 10000} {
+		t.Run(fmt.Sprint(level), func(t *testing.T) {
+			command := exec.Command(os.Args[0], "-test.run=^TestVerboseHTTPLoggingHelper$", "-logtostderr=true", fmt.Sprintf("-v=%d", level))
+			command.Env = append(os.Environ(), "ARCHIVER_VERBOSE_TEST=1")
+			output, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("verbose logging helper: %v: %s", err, output)
+			}
+			logs := string(output)
+			hasRequest := strings.Contains(logs, "HTTP request method=GET")
+			if hasRequest != (level >= 53) {
+				t.Fatalf("verbosity %d request logging = %t; logs: %s", level, hasRequest, logs)
+			}
+			if level >= 53 && (!strings.Contains(logs, "HTTP retry decision status=503") ||
+				!strings.Contains(logs, "attempt=2") || !strings.Contains(logs, "status=200")) {
+				t.Fatalf("verbosity %d missing retry or response diagnostics: %s", level, logs)
+			}
+			for _, secret := range []string{"private-secret", "query-secret", "cookie-secret"} {
+				if strings.Contains(logs, secret) {
+					t.Errorf("verbosity %d exposed %q in logs", level, secret)
+				}
+			}
+		})
+	}
+}
+
+func TestVerboseHTTPLoggingHelper(t *testing.T) {
+	if os.Getenv("ARCHIVER_VERBOSE_TEST") != "1" {
+		t.Skip("subprocess helper")
+	}
+	requests := 0
+	server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		requests++
+		if requests == 1 {
+			w.WriteHeader(nethttp.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(nethttp.StatusOK)
+	}))
+	defer server.Close()
+	client := newClient()
+	client.RetryWaitMin = time.Millisecond
+	client.RetryWaitMax = time.Millisecond
+	response, err := do(client, context.Background(), nethttp.MethodGet, server.URL+"/private-secret?token=query-secret", nethttp.Header{
+		"Cookie": []string{"cookie-secret"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != nethttp.StatusOK || requests != 2 {
+		t.Fatalf("response status = %d, requests = %d; want 200 after one retry", response.StatusCode, requests)
+	}
+}
 
 func TestDoPassesRequestDetails(t *testing.T) {
 	server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {

@@ -60,6 +60,49 @@ func testRegistry(t *testing.T, pageURL, profile, expectedName string, archiveMi
 	return site, page
 }
 
+func TestVerbosePageRunLogging(t *testing.T) {
+	command := exec.Command(os.Args[0], "-test.run=^TestVerbosePageRunLoggingHelper$", "-logtostderr=true", "-v=52")
+	command.Env = append(os.Environ(), "ARCHIVER_VERBOSE_PAGE_TEST=1")
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("verbose page-run helper: %v: %s", err, output)
+	}
+	logs := string(output)
+	for _, expected := range []string{"Crawl batch started", "Page run started", "Page response", "Page parsed", "Asset result", "Source map result", "Capture finished", "Page run failed"} {
+		if !strings.Contains(logs, expected) {
+			t.Errorf("missing %q in logs: %s", expected, logs)
+		}
+	}
+	if strings.Contains(logs, "query-secret") {
+		t.Error("verbose page-run logs exposed a URL query")
+	}
+}
+
+func TestVerbosePageRunLoggingHelper(t *testing.T) {
+	if os.Getenv("ARCHIVER_VERBOSE_PAGE_TEST") != "1" {
+		t.Skip("subprocess helper")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><page-meta data-internal-page-name="Home"></page-meta><script src="/app.js?token=query-secret"></script></head></html>`))
+		case "/app.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte("//# sourceMappingURL=/app.js.map?token=query-secret\n"))
+		case "/app.js.map":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL+"?token=query-secret", registry.Unauthenticated, "Home", false)
+	if err := RunPagesWithOptions(context.Background(), site, []registry.Page{page}, t.TempDir(), RunOptions{}, 1); err == nil {
+		t.Fatal("expected source-map denial to fail the page run")
+	}
+}
+
 func readSnapshotMetadata(t *testing.T, root string) (string, archive.PageMetadata) {
 	t.Helper()
 	var metadataPath string
@@ -144,12 +187,15 @@ func TestRunPageArchivesControlAndVariantIdentities(t *testing.T) {
 		observed    string
 		wantClass   string
 		wantMatched bool
+		meta        string
 	}{
-		{"control", "Home", archive.IdentityControl, true},
-		{"variant", "HomeExperiment", archive.IdentityVariant, false},
+		{"legacy control", "Home", archive.IdentityControl, true, `<page-meta data-internal-page-name="%s"></page-meta>`},
+		{"legacy variant", "HomeExperiment", archive.IdentityVariant, false, `<page-meta data-internal-page-name="%s"></page-meta>`},
+		{"meta control", "Home", archive.IdentityControl, true, `<meta name="page-meta" data-internal-page-name="%s" />`},
+		{"meta variant", "HomeExperiment", archive.IdentityVariant, false, `<meta name="page-meta" data-internal-page-name="%s" />`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			rawHTML := []byte(fmt.Sprintf(`<html><head><page-meta data-internal-page-name="%s"></page-meta></head><body>page</body></html>`, test.observed))
+			rawHTML := []byte("<html><head>" + fmt.Sprintf(test.meta, test.observed) + "</head><body>page</body></html>")
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				_, _ = w.Write(rawHTML)
@@ -181,6 +227,32 @@ func TestRunPageArchivesControlAndVariantIdentities(t *testing.T) {
 			}
 			if metadata.RequestedURL != server.URL || metadata.FinalURL != server.URL {
 				t.Fatalf("requested/final URLs = %q/%q; want %q", metadata.RequestedURL, metadata.FinalURL, server.URL)
+			}
+		})
+	}
+}
+
+func TestExtractPageNameMetaForms(t *testing.T) {
+	tests := []struct {
+		name      string
+		html      string
+		wantName  string
+		wantError string
+	}{
+		{"production", `<head><meta name="page-meta" data-internal-page-name="Landing" /></head>`, "Landing", ""},
+		{"case and order", `<HEAD><META DATA-INTERNAL-PAGE-NAME=" Variant " NAME="PAGE-META"></HEAD>`, "Variant", ""},
+		{"unrelated meta", `<head><meta name="description" data-internal-page-name="Wrong"><meta name="page-meta" data-internal-page-name="Home"></head>`, "Home", ""},
+		{"outside head", `<head></head><body><meta name="page-meta" data-internal-page-name="Wrong"></body>`, "", "page-meta element was not found in HTML head"},
+		{"missing name", `<head><meta name="page-meta"></head>`, "", "page-meta is missing a non-empty data-internal-page-name"},
+		{"empty name", `<head><meta name="page-meta" data-internal-page-name="  "></head>`, "", "page-meta is missing a non-empty data-internal-page-name"},
+		{"duplicates", `<head><meta name="page-meta" data-internal-page-name="Home"><meta name="page-meta" data-internal-page-name="Other"></head>`, "", "multiple page-meta elements in HTML head"},
+		{"mixed duplicates", `<head><page-meta data-internal-page-name="Home"></page-meta><meta name="page-meta" data-internal-page-name="Other"></head>`, "", "multiple page-meta elements in HTML head"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			name, diagnostic := extractPageName([]byte(test.html))
+			if name != test.wantName || diagnostic != test.wantError {
+				t.Fatalf("extractPageName() = %q, %q; want %q, %q", name, diagnostic, test.wantName, test.wantError)
 			}
 		})
 	}
@@ -471,15 +543,15 @@ func TestRunPageFetchesAndArchivesOnlyAllowlistedBundles(t *testing.T) {
 
 	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
 	archiveRoot := t.TempDir()
-	if err := RunPage(context.Background(), site, page, archiveRoot); err == nil {
-		t.Fatal("RunPage() error = nil; want partial bundle-capture error for rejected host")
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatalf("RunPage() should succeed while excluding disallowed hosts: %v", err)
 	}
 
 	_, metadata := readSnapshotMetadata(t, archiveRoot)
 	if metadata.BundleDiscoveryStatus != "complete" || len(metadata.BundleReferences) != 2 {
 		t.Fatalf("bundle discovery metadata = %#v", metadata)
 	}
-	if metadata.BundleCaptureStatus != "partial" || len(metadata.Bundles) != 2 {
+	if metadata.BundleCaptureStatus != "complete" || len(metadata.Bundles) != 2 {
 		t.Fatalf("bundle capture metadata = %#v", metadata)
 	}
 	if metadata.BundleReferences[0].PolicyStatus != "allowed" ||
@@ -487,8 +559,8 @@ func TestRunPageFetchesAndArchivesOnlyAllowlistedBundles(t *testing.T) {
 		strings.Join(metadata.BundleReferences[0].Sources, ",") != "home,navigation" {
 		t.Fatalf("merged bundle reference = %#v", metadata.BundleReferences[0])
 	}
-	if metadata.BundleReferences[1].PolicyStatus != "rejected" {
-		t.Fatalf("offsite bundle policy status = %#v; want rejected", metadata.BundleReferences[1])
+	if metadata.BundleReferences[1].PolicyStatus != "excluded" {
+		t.Fatalf("offsite bundle policy status = %#v; want excluded", metadata.BundleReferences[1])
 	}
 	select {
 	case <-bundleRequests:
@@ -511,8 +583,66 @@ func TestRunPageFetchesAndArchivesOnlyAllowlistedBundles(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(archiveRoot, filepath.FromSlash(metadata.Bundles[0].ArchivePath))); err != nil {
 		t.Fatalf("archived bundle is missing: %v", err)
 	}
-	if metadata.Bundles[1].FetchStatus != "rejected" {
-		t.Fatalf("offsite bundle result = %#v; want rejected", metadata.Bundles[1])
+	if metadata.Bundles[1].FetchStatus != "excluded" {
+		t.Fatalf("offsite bundle result = %#v; want excluded", metadata.Bundles[1])
+	}
+	state, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+	if err != nil || state == nil {
+		t.Fatalf("page state = %#v, %v; want successful state despite excluded script", state, err)
+	}
+}
+
+func TestRunPageHonorsConfiguredCrawlLimits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.URL.Path == "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script></head></html>`))
+		case strings.HasSuffix(request.URL.Path, ".js"):
+			w.Header().Set("Content-Type", "application/javascript")
+			fmt.Fprintf(w, "//# sourceMappingURL=%s.map\n", request.URL.Path)
+		case strings.HasSuffix(request.URL.Path, ".js.map"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":3,"sources":["src/test.ts"],"sourcesContent":["test"],"mappings":""}`))
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+
+	for _, test := range []struct {
+		name        string
+		limits      CrawlLimits
+		wantErr     bool
+		wantBundles int
+	}{
+		{"discovery limited", CrawlLimits{MaxBundleReferencesPerPage: 2, MaxAssetsPerRun: 6}, true, 2},
+		{"requests limited", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 5}, true, 3},
+		{"response size limited", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetResponseBytes: 5}, true, 3},
+		{"run size limited", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetRunBytes: 5}, true, 3},
+		{"sufficient bounds", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetResponseBytes: 1024, MaxAssetRunBytes: 1024}, false, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			err := RunPageWithOptions(context.Background(), site, page, root, RunOptions{Limits: test.limits})
+			if (err != nil) != test.wantErr {
+				t.Fatalf("RunPageWithOptions() error = %v; wantErr %t", err, test.wantErr)
+			}
+			_, metadata := readSnapshotMetadata(t, root)
+			if len(metadata.Bundles) != test.wantBundles {
+				t.Fatalf("bundle observations = %d; want %d", len(metadata.Bundles), test.wantBundles)
+			}
+			state, stateErr := archive.ReadPageState(root, page.Key, page.AccessProfile)
+			if stateErr != nil || (state == nil) != test.wantErr {
+				t.Fatalf("page state = %#v, %v; want success=%t", state, stateErr, !test.wantErr)
+			}
+		})
+	}
+	if err := RunPageWithOptions(context.Background(), site, page, t.TempDir(), RunOptions{
+		Limits: CrawlLimits{MaxAssetsPerRun: -1},
+	}); err == nil {
+		t.Fatal("negative limits should be rejected")
 	}
 }
 
@@ -600,6 +730,71 @@ func TestRunPageRecursivelyArchivesBundlesSourceMapsAndRecoveredSources(t *testi
 	}
 	if sharedVersions != 2 {
 		t.Fatalf("shared source versions = %d; want conflicting contents retained", sharedVersions)
+	}
+}
+
+func TestRunPageDoesNotFetchBundleModuleMetadata(t *testing.T) {
+	var unwanted atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/entry.js"></script></head></html>`))
+		case "/entry.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`var modules={"./internal.js":1}; var debug={fileName:"/src/component.js"}; import("./chunk.js");`))
+		case "/chunk.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`window.loaded=true;`))
+		default:
+			unwanted.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "", false)
+	root := t.TempDir()
+	if err := RunPage(context.Background(), site, page, root); err != nil {
+		t.Fatal(err)
+	}
+	if got := unwanted.Load(); got != 0 {
+		t.Fatalf("metadata-only filenames received %d requests", got)
+	}
+	_, metadata := readSnapshotMetadata(t, root)
+	if metadata.BundleCaptureStatus != "complete" || len(metadata.Bundles) != 2 {
+		t.Fatalf("bundle capture = %#v", metadata.Bundles)
+	}
+}
+
+func TestRunPageStillFailsWhenActualNestedBundleIsDenied(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/entry.js"></script></head></html>`))
+		case "/entry.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`import("./denied.js");`))
+		case "/denied.js":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "", false)
+	root := t.TempDir()
+	if err := RunPage(context.Background(), site, page, root); err == nil {
+		t.Fatal("a denied nested bundle should make the run incomplete")
+	}
+	_, metadata := readSnapshotMetadata(t, root)
+	if len(metadata.Bundles) != 2 || metadata.Bundles[1].FetchStatus != "failed" ||
+		metadata.Bundles[1].ResponseStatus != http.StatusForbidden {
+		t.Fatalf("denied nested bundle metadata = %#v", metadata.Bundles)
+	}
+	state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil || state != nil {
+		t.Fatalf("page state after denied bundle = %#v, %v; want no successful state", state, err)
 	}
 }
 
@@ -1083,8 +1278,8 @@ func TestRunPageDoesNotRequestMiscAssetsOutsideAllowlist(t *testing.T) {
 
 	site, page := testRegistry(t, source.URL, registry.Unauthenticated, "Home", true)
 	archiveRoot := t.TempDir()
-	if err := RunPage(context.Background(), site, page, archiveRoot); err == nil {
-		t.Fatal("RunPage() error = nil; want incomplete-capture error for rejected asset")
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatalf("RunPage() should succeed while excluding disallowed scripts: %v", err)
 	}
 
 	_, metadata := readSnapshotMetadata(t, archiveRoot)
@@ -1093,8 +1288,8 @@ func TestRunPageDoesNotRequestMiscAssetsOutsideAllowlist(t *testing.T) {
 		t.Fatal("disallowed asset host received a request")
 	default:
 	}
-	if len(metadata.MiscAssets) != 1 || metadata.MiscAssets[0].Status != "rejected" {
-		t.Fatalf("disallowed asset metadata = %#v; want a recorded rejection", metadata.MiscAssets)
+	if len(metadata.MiscAssets) != 1 || metadata.MiscAssets[0].Status != "excluded" {
+		t.Fatalf("disallowed asset metadata = %#v; want a recorded exclusion", metadata.MiscAssets)
 	}
 }
 

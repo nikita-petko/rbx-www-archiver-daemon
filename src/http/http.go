@@ -2,11 +2,24 @@ package http
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io"
 	nethttp "net/http"
+	"net/url"
 
 	"github.com/hashicorp/go-retryablehttp"
 )
+
+// DescribeTarget identifies a URL without logging its path, query or credentials.
+func DescribeTarget(rawURL string) string {
+	digest := sha256.Sum256([]byte(rawURL))
+	host := ""
+	if parsed, err := url.Parse(rawURL); err == nil {
+		host = parsed.Hostname()
+	}
+	return fmt.Sprintf("host=%q url_id=%x", host, digest[:6])
+}
 
 // Client returns the global HTTP client instance used for making requests.
 func Client() *retryablehttp.Client {

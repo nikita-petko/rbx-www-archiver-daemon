@@ -216,6 +216,10 @@ func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
 	}
 	assets := make([]assetDigestInput, 0, len(metadata.Bundles)+len(metadata.MiscAssets))
 	for _, bundle := range metadata.Bundles {
+		if bundle.FetchStatus == "excluded" {
+			assets = append(assets, assetDigestInput{URL: bundle.URL, Kind: "excluded-javascript-bundle"})
+			continue
+		}
 		if bundle.FetchStatus != "archived" && bundle.FetchStatus != "not_modified" {
 			return "", false
 		}
@@ -245,6 +249,10 @@ func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
 			return "", false
 		}
 		for _, asset := range metadata.MiscAssets {
+			if asset.Status == "excluded" {
+				assets = append(assets, assetDigestInput{URL: asset.URL, Kind: "excluded-" + asset.Kind})
+				continue
+			}
 			if asset.Status != "archived" {
 				return "", false
 			}

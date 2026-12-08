@@ -58,10 +58,20 @@ func main() {
 	if *flags.MaxConcurrency < 1 {
 		glog.Fatalf("--max-concurrency must be greater than zero")
 	}
+	if *flags.MaxAssetsPerRun < 1 || *flags.MaxBundleReferencesPerPage < 1 ||
+		*flags.MaxAssetResponseBytes < 1 || *flags.MaxAssetRunBytes < 1 {
+		glog.Fatalf("Crawl limits must be greater than zero")
+	}
 	work := func(ctx context.Context) error {
 		return crawler.RunPagesWithOptions(ctx, pageRegistry, pages, *flags.ArchiveRoot, crawler.RunOptions{
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
+			Limits: crawler.CrawlLimits{
+				MaxAssetsPerRun:            *flags.MaxAssetsPerRun,
+				MaxBundleReferencesPerPage: *flags.MaxBundleReferencesPerPage,
+				MaxAssetResponseBytes:      *flags.MaxAssetResponseBytes,
+				MaxAssetRunBytes:           *flags.MaxAssetRunBytes,
+			},
 			GitHubConfig: archive.GitHubConfig{
 				RemoteURL:  *flags.GitHubRemoteURL,
 				Username:   *flags.GitHubUsername,

@@ -70,3 +70,28 @@ func TestScanJavaScriptDeduplicatesAndCapsReferences(t *testing.T) {
 		t.Fatalf("capped JavaScript refs = %#v", got)
 	}
 }
+
+func TestScanJavaScriptIgnoresModuleKeysAndNonURLFragments(t *testing.T) {
+	content := []byte(`
+		var modules = {"./local.js": 12, "./another.js": 34};
+		var debug = {fileName:"/Users/developer/src/widget.js"};
+		var library = "cdn.example.test/vendor/library.js";
+		var part = prefix.concat("/api.js");
+		var worker = "/workers/render.mjs";
+		import("./local.js");
+		import("chunk.js");
+		require("../other.js");
+		//# sourceMappingURL=app.js.map
+	`)
+	got := ScanJavaScript(content, 3)
+	if !got.Truncated || strings.Join(got.Bundles, ",") != "/workers/render.mjs,./local.js,chunk.js" {
+		t.Fatalf("nested bundle refs = %#v; want three real references and truncation", got)
+	}
+	full := ScanJavaScript(content, 10)
+	if full.Truncated || strings.Join(full.Bundles, ",") != "/workers/render.mjs,./local.js,chunk.js,../other.js" {
+		t.Fatalf("nested bundle refs = %#v; want only actual URL references", full)
+	}
+	if strings.Join(full.SourceMaps, ",") != "app.js.map" {
+		t.Fatalf("source-map refs = %#v", full.SourceMaps)
+	}
+}

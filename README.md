@@ -146,6 +146,20 @@ go run -mod=vendor main.go \
   --pulse
 ```
 
+Per-run bounds can be raised with `--max-assets-per-run` (default 100),
+`--max-bundle-references-per-page` (100), `--max-asset-response-bytes`
+(10 MiB), and `--max-asset-run-bytes` (50 MiB). Their environment variables
+are the uppercase flag names with underscores. URLs for JavaScript outside the
+asset allowlist are recorded as excluded, not fetched, and do not by themselves
+make the run incomplete. Invalid URLs, permitted-asset failures, and truncated
+captures still prevent success.
+
+For diagnostics, add `-v=51` for page-run, capture, and Git lifecycle logs;
+`-v=52` adds per-asset and source-map results; `-v=53` adds HTTP attempts,
+response codes, and retry decisions. The default verbosity is 50. Diagnostic
+URL labels include the host and a short URL hash, not the path, query, headers,
+or response body.
+
 The following production routes are not crawl targets until concrete values
 are supplied in both configuration files:
 

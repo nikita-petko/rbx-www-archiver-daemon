@@ -33,6 +33,36 @@ type RunOptions struct {
 	GitIntegrationEnabled    bool
 	GitHubIntegrationEnabled bool
 	GitHubConfig             archive.GitHubConfig
+	Limits                   CrawlLimits
+}
+
+type CrawlLimits struct {
+	MaxAssetsPerRun            int
+	MaxBundleReferencesPerPage int
+	MaxAssetResponseBytes      int64
+	MaxAssetRunBytes           int64
+}
+
+func (limits CrawlLimits) resolved() (CrawlLimits, error) {
+	if limits.MaxAssetsPerRun == 0 {
+		limits.MaxAssetsPerRun = maxAssetsPerRun
+	}
+	if limits.MaxBundleReferencesPerPage == 0 {
+		limits.MaxBundleReferencesPerPage = maxBundleReferencesPerPage
+	}
+	if limits.MaxAssetResponseBytes == 0 {
+		limits.MaxAssetResponseBytes = maxAssetResponseBytes
+	}
+	if limits.MaxAssetRunBytes == 0 {
+		limits.MaxAssetRunBytes = maxAssetRunBytes
+	}
+	if limits.MaxAssetsPerRun < 1 || limits.MaxAssetsPerRun == int(^uint(0)>>1) ||
+		limits.MaxBundleReferencesPerPage < 1 ||
+		limits.MaxAssetResponseBytes < 1 || limits.MaxAssetResponseBytes == int64(^uint64(0)>>1) ||
+		limits.MaxAssetRunBytes < 1 || limits.MaxAssetRunBytes == int64(^uint64(0)>>1) {
+		return CrawlLimits{}, fmt.Errorf("crawl limits must be positive and below their maximum integer values")
+	}
+	return limits, nil
 }
 
 const (
@@ -69,6 +99,7 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	jobs := make(chan pageJob)
 	runErrors := make([]error, len(pages))
 	workerCount := min(maxConcurrency, len(pages))
+	glog.V(51).Infof("Crawl batch started pages=%d concurrency=%d", len(pages), workerCount)
 	var workers sync.WaitGroup
 	workers.Add(workerCount)
 	for range workerCount {
@@ -92,7 +123,9 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 			}
 			close(jobs)
 			workers.Wait()
-			return errors.Join(runErrors...)
+			err := errors.Join(runErrors...)
+			glog.V(51).Infof("Crawl batch finished pages=%d failed=%t", len(pages), err != nil)
+			return err
 		}
 	}
 	close(jobs)
@@ -104,6 +137,10 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	unlock := lockPageRun(page)
 	defer unlock()
 
+	limits, err := options.Limits.resolved()
+	if err != nil {
+		return err
+	}
 	if options.GitHubIntegrationEnabled {
 		if !options.GitIntegrationEnabled {
 			return fmt.Errorf("GitHub integration requires local Git integration")
@@ -115,9 +152,11 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 
 	attemptStartedAt := time.Now().UTC()
 	attemptCrawlID := attemptStartedAt.Format("20060102T150405.000000000Z")
+	glog.V(51).Infof("Page run started page=%q profile=%s attempt=%s max_assets=%d max_bundle_references=%d max_asset_response_bytes=%d max_asset_run_bytes=%d", page.Key, page.AccessProfile, attemptCrawlID, limits.MaxAssetsPerRun, limits.MaxBundleReferencesPerPage, limits.MaxAssetResponseBytes, limits.MaxAssetRunBytes)
 	var requestedURL string
 	defer func() {
 		if runErr == nil {
+			glog.V(51).Infof("Page run finished page=%q profile=%s attempt=%s elapsed=%s", page.Key, page.AccessProfile, attemptCrawlID, time.Since(attemptStartedAt))
 			return
 		}
 		failure := archive.PageRunFailure{
@@ -130,8 +169,10 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 			Error:         runErr.Error(),
 		}
 		if err := archive.WritePageRunFailure(archiveRoot, failure); err != nil {
+			glog.V(51).Infof("Page run failure record failed page=%q profile=%s attempt=%s", page.Key, page.AccessProfile, attemptCrawlID)
 			runErr = errors.Join(runErr, fmt.Errorf("record failed page run: %w", err))
 		}
+		glog.V(51).Infof("Page run failed page=%q profile=%s attempt=%s elapsed=%s", page.Key, page.AccessProfile, attemptCrawlID, time.Since(attemptStartedAt))
 	}()
 
 	previousState, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
@@ -173,6 +214,7 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return fmt.Errorf("fetch page %q: %w", page.Key, err)
 	}
 	defer response.Body.Close()
+	glog.V(51).Infof("Page response page=%q profile=%s status=%d", page.Key, page.AccessProfile, response.StatusCode)
 
 	if response.StatusCode != nethttp.StatusOK {
 		if location := response.Header.Get("Location"); location != "" {
@@ -207,7 +249,7 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	}
 
 	observedName, identityDiagnostic := extractPageName(rawHTML)
-	bundleReferences, bundleDiscoveryTruncated := discoverBundleReferences(site, response.Request.URL, parsedHTML)
+	bundleReferences, bundleDiscoveryTruncated := discoverBundleReferences(site, response.Request.URL, parsedHTML, limits.MaxBundleReferencesPerPage)
 	expectedName, hasExpectedName := site.ExpectedControlPageName(page)
 	classification := archive.IdentityObserved
 	var identityMatched *bool
@@ -250,8 +292,9 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	if bundleDiscoveryTruncated {
 		metadata.BundleDiscoveryStatus = "truncated"
 	}
+	glog.V(51).Infof("Page parsed page=%q profile=%s crawl=%s bytes=%d identity=%s bundle_references=%d discovery_truncated=%t", page.Key, page.AccessProfile, metadata.CrawlID, len(rawHTML), classification, len(bundleReferences), bundleDiscoveryTruncated)
 
-	budget := newAssetCaptureBudget()
+	budget := newAssetCaptureBudget(limits)
 	bundles, recoveredSources, bundleCaptureTruncated := captureBundles(ctx, site, page, response.Request.URL, headers, bundleReferences, budget, archiveRoot, previousState)
 	bundles, bundleArchiveErr := archive.WriteBundles(archiveRoot, page.Key, page.AccessProfile, metadata.CrawlID, bundles)
 	metadata.Bundles = bundles
@@ -284,12 +327,22 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	} else if page.ArchiveMiscAssets {
 		metadata.MiscAssetCaptureStatus = "not_applicable"
 	}
+	glog.V(51).Infof("Capture finished page=%q profile=%s crawl=%s bundles=%d bundle_status=%s source_tree_status=%s sources=%d misc_assets=%d misc_status=%s requests=%d bytes=%d", page.Key, page.AccessProfile, metadata.CrawlID, len(bundles), metadata.BundleCaptureStatus, metadata.SourceTreeStatus, len(recoveredSources), len(metadata.MiscAssets), metadata.MiscAssetCaptureStatus, budget.requests, budget.totalBytes)
+	if glog.V(52) {
+		for _, captured := range bundles {
+			glog.Infof("Bundle result page=%q profile=%s %s fetch=%s status=%d source_maps=%d source_map_status=%s", page.Key, page.AccessProfile, crawlerhttp.DescribeTarget(captured.URL), captured.FetchStatus, captured.ResponseStatus, len(captured.SourceMaps), captured.SourceMapStatus)
+			for _, sourceMap := range captured.SourceMaps {
+				glog.Infof("Source map result page=%q profile=%s %s mapped=%t fetch=%s status=%d parse=%s sources=%d error=%q", page.Key, page.AccessProfile, crawlerhttp.DescribeTarget(sourceMap.URL), sourceMap.RetrievalURL != "", sourceMap.FetchStatus, sourceMap.ResponseStatus, sourceMap.ParseStatus, sourceMap.SourceCount, sourceMap.Error)
+			}
+		}
+	}
 	changeSignals, nextState := archive.ComparePage(previousState, metadata, rawHTML)
 	metadata.ChangeSignals = changeSignals
 	pageSnapshotPath, err := archive.WritePage(archiveRoot, metadata, rawHTML, metadata.MiscAssets...)
 	if err != nil {
 		return fmt.Errorf("archive page %q: %w", page.Key, err)
 	}
+	glog.V(51).Infof("Page snapshot written page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -302,6 +355,7 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return fmt.Errorf("page archived with incomplete bundle or source-map capture; last-success state not advanced")
 	}
 	if options.GitIntegrationEnabled {
+		glog.V(51).Infof("Local Git commit starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 		unlock, err := lockArchiveGitRun(archiveRoot)
 		if err != nil {
 			return fmt.Errorf("lock archive Git operations: %w", err)
@@ -313,7 +367,9 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		if err := archive.CommitPageRun(ctx, archiveRoot, message, paths, nextState); err != nil {
 			return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)
 		}
+		glog.V(51).Infof("Local Git commit completed page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 		if options.GitHubIntegrationEnabled {
+			glog.V(51).Infof("GitHub sync starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 			status := archive.GitHubSyncStatus{
 				RegistryKey:   page.Key,
 				AccessProfile: page.AccessProfile,
@@ -332,6 +388,7 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 			if err := archive.WriteGitHubSyncStatus(archiveRoot, status); err != nil {
 				glog.Warningf("Could not write GitHub sync status for page %s (%s) crawl %s: %v", page.Key, page.AccessProfile, metadata.CrawlID, err)
 			}
+			glog.V(51).Infof("GitHub sync finished page=%q profile=%s crawl=%s status=%s", page.Key, page.AccessProfile, metadata.CrawlID, status.Status)
 		}
 	} else if err := archive.WritePageState(archiveRoot, nextState); err != nil {
 		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
@@ -376,8 +433,8 @@ func pageRunGitPaths(page registry.Page, metadata archive.PageMetadata, pageSnap
 	return paths
 }
 
-func discoverBundleReferences(site *registry.Registry, pageURL *url.URL, document *gohtml.Node) ([]archive.BundleReference, bool) {
-	discovered, truncated := bundle.Discover(document, maxBundleReferencesPerPage)
+func discoverBundleReferences(site *registry.Registry, pageURL *url.URL, document *gohtml.Node, limit int) ([]archive.BundleReference, bool) {
+	discovered, truncated := bundle.Discover(document, limit)
 	references := make([]archive.BundleReference, 0, len(discovered))
 	byURL := make(map[string]int, len(discovered))
 	for _, reference := range discovered {
@@ -392,7 +449,7 @@ func discoverBundleReferences(site *registry.Registry, pageURL *url.URL, documen
 		if !site.AllowsAssetURL(resolvedURL) {
 			references = append(references, archive.BundleReference{
 				URL: resolvedURL, Names: reference.Names, Sources: reference.Sources,
-				PolicyStatus: "rejected", PolicyError: "bundle host is outside the asset-domain allowlist",
+				PolicyStatus: "excluded", PolicyError: "bundle host is outside the asset-domain allowlist",
 			})
 			continue
 		}
@@ -452,6 +509,7 @@ type assetCaptureBudget struct {
 	requests   int
 	totalBytes int64
 	fetched    map[string]fetchedResource
+	limits     CrawlLimits
 }
 
 type fetchedResource struct {
@@ -470,8 +528,8 @@ type assetValidators struct {
 	lastModified string
 }
 
-func newAssetCaptureBudget() *assetCaptureBudget {
-	return &assetCaptureBudget{fetched: make(map[string]fetchedResource)}
+func newAssetCaptureBudget(limits CrawlLimits) *assetCaptureBudget {
+	return &assetCaptureBudget{fetched: make(map[string]fetchedResource), limits: limits}
 }
 
 type bundleWorkItem struct {
@@ -522,7 +580,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 			queuedItem.referringBundles = mergeStrings(queuedItem.referringBundles, item.referringBundles)
 			return
 		}
-		if len(queue) >= maxAssetsPerRun {
+		if len(queue) >= budget.limits.MaxAssetsPerRun {
 			truncated = true
 			return
 		}
@@ -553,6 +611,9 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		}
 		if item.reference.PolicyStatus != "allowed" {
 			bundleMetadata.FetchStatus = "rejected"
+			if item.reference.PolicyStatus == "excluded" {
+				bundleMetadata.FetchStatus = "excluded"
+			}
 			bundleMetadata.FetchError = item.reference.PolicyError
 			processed[item.reference.URL] = len(bundles)
 			bundles = append(bundles, bundleMetadata)
@@ -607,7 +668,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		}
 		fetchStatus := resource.Status
 		if resource.Status == "not_modified" {
-			content, readErr := readPreviousBundleContent(archiveRoot, validator)
+			content, readErr := readPreviousBundleContent(archiveRoot, validator, budget.limits.MaxAssetResponseBytes)
 			validatorMismatch := hasValidator && validator.ResponseURL != "" && resource.ResponseURL != validator.ResponseURL
 			if validator.ETag != "" && resource.ETag != "" && validator.ETag != resource.ETag {
 				validatorMismatch = true
@@ -661,7 +722,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				responseURL.Hostname() != "" && site.AllowsAssetURL(responseURL.String()) {
 				referenceBaseURL = responseURL
 			}
-			scan := bundle.ScanJavaScript(resource.Content, maxAssetsPerRun)
+			scan := bundle.ScanJavaScript(resource.Content, budget.limits.MaxAssetsPerRun)
 			if scan.Truncated {
 				truncated = true
 			}
@@ -678,6 +739,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 						reference.PolicyStatus = "allowed"
 						reference.PolicyError = ""
 					} else {
+						reference.PolicyStatus = "excluded"
 						reference.PolicyError = "nested bundle host is outside the asset-domain allowlist"
 					}
 				}
@@ -757,10 +819,13 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				})
 				continue
 			}
+			if retrievalURL != resolvedMapURL && bool(glog.V(52)) {
+				glog.Infof("Source map mapping original_%s retrieval_%s", crawlerhttp.DescribeTarget(resolvedMapURL), crawlerhttp.DescribeTarget(retrievalURL))
+			}
 
 			result, cached := sourceMapCache[retrievalURL]
 			if !cached {
-				if sourceMapRequests >= maxAssetsPerRun {
+				if sourceMapRequests >= budget.limits.MaxAssetsPerRun {
 					result.metadata = archive.SourceMapMetadata{
 						FetchStatus: "skipped", ParseStatus: "not_attempted",
 						Error: "per-run source-map request limit reached",
@@ -847,11 +912,18 @@ func sourceTreeStatus(bundles []archive.BundleMetadata, sources []archive.Recove
 	return "complete"
 }
 
-func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, assetURL string, budget *assetCaptureBudget, validators *assetValidators) fetchedResource {
+func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, assetURL string, budget *assetCaptureBudget, validators *assetValidators) (result fetchedResource) {
+	cacheHit := false
+	if glog.V(52) {
+		defer func() {
+			glog.Infof("Asset result page=%q profile=%s %s status=%s response_status=%d bytes=%d conditional=%t cached=%t requests=%d total_bytes=%d error=%q", page.Key, page.AccessProfile, crawlerhttp.DescribeTarget(assetURL), result.Status, result.ResponseCode, len(result.Content), validators != nil, cacheHit, budget.requests, budget.totalBytes, result.Error)
+		}()
+	}
 	if cached, exists := budget.fetched[assetURL]; exists {
+		cacheHit = true
 		return cached
 	}
-	if budget.requests >= maxAssetsPerRun || budget.totalBytes >= maxAssetRunBytes {
+	if budget.requests >= budget.limits.MaxAssetsPerRun || budget.totalBytes >= budget.limits.MaxAssetRunBytes {
 		resource := fetchedResource{Status: "skipped", Error: "per-run asset request or byte limit reached"}
 		budget.fetched[assetURL] = resource
 		return resource
@@ -865,8 +937,8 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	}
 
 	budget.requests++
-	remainingBytes := maxAssetRunBytes - budget.totalBytes
-	responseLimit := int64(maxAssetResponseBytes)
+	remainingBytes := budget.limits.MaxAssetRunBytes - budget.totalBytes
+	responseLimit := budget.limits.MaxAssetResponseBytes
 	if remainingBytes < responseLimit {
 		responseLimit = remainingBytes
 	}
@@ -966,7 +1038,7 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	return resource
 }
 
-func readPreviousBundleContent(root string, state archive.BundleValidatorState) ([]byte, error) {
+func readPreviousBundleContent(root string, state archive.BundleValidatorState, responseLimit int64) ([]byte, error) {
 	if state.SHA256 == "" || state.ArchivePath == "" ||
 		filepath.IsAbs(state.ArchivePath) || strings.Contains(state.ArchivePath, "\\") {
 		return nil, fmt.Errorf("previous bundle path or digest is invalid")
@@ -1000,11 +1072,11 @@ func readPreviousBundleContent(root string, state archive.BundleValidatorState) 
 	}
 	defer file.Close()
 
-	content, err := io.ReadAll(io.LimitReader(file, maxAssetResponseBytes+1))
+	content, err := io.ReadAll(io.LimitReader(file, responseLimit+1))
 	if err != nil {
 		return nil, fmt.Errorf("read previous bundle: %w", err)
 	}
-	if len(content) > maxAssetResponseBytes {
+	if int64(len(content)) > responseLimit {
 		return nil, fmt.Errorf("previous bundle exceeds the asset response limit")
 	}
 	digest := sha256.Sum256(content)
@@ -1024,7 +1096,9 @@ func miscAssetFromResource(assetURL, kind string, resource fetchedResource) arch
 func bundleCaptureStatus(bundles []archive.BundleMetadata, truncated bool) string {
 	archived := 0
 	for _, bundle := range bundles {
-		if bundle.FetchStatus == "archived" || bundle.FetchStatus == "not_modified" {
+		if bundle.FetchStatus == "excluded" {
+			continue
+		} else if bundle.FetchStatus == "archived" || bundle.FetchStatus == "not_modified" {
 			archived++
 		} else {
 			truncated = true
@@ -1054,7 +1128,7 @@ type assetReference struct {
 }
 
 func captureMiscAssets(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, document *gohtml.Node, budget *assetCaptureBudget) ([]archive.MiscAsset, bool) {
-	queue, truncated := discoverMiscAssetReferences(document, pageURL)
+	queue, truncated := discoverMiscAssetReferences(document, pageURL, budget.limits.MaxAssetsPerRun)
 	queued := make(map[string]struct{}, len(queue))
 	for _, reference := range queue {
 		queued[assetReferenceKey(reference)] = struct{}{}
@@ -1066,6 +1140,14 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 		reference := queue[index]
 		assetURL, err := resolveAssetURL(reference.baseURL, reference.rawURL, site)
 		if err != nil {
+			normalized, normalizeErr := normalizeBundleURL(reference.baseURL, reference.rawURL)
+			if reference.kind == "javascript" && normalizeErr == nil && !site.AllowsAssetURL(normalized) {
+				assets = append(assets, archive.MiscAsset{
+					URL: normalized, Kind: reference.kind, Status: "excluded",
+					Error: "asset host is outside the asset-domain allowlist",
+				})
+				continue
+			}
 			assets = append(assets, archive.MiscAsset{
 				URL: reference.rawURL, Kind: reference.kind, Status: "rejected",
 				Error: "asset URL is invalid or outside the asset-domain allowlist",
@@ -1085,7 +1167,7 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 		}
 		resource, exists := budget.fetched[assetURL]
 		if !exists {
-			if budget.requests >= maxAssetsPerRun || budget.totalBytes >= maxAssetRunBytes {
+			if budget.requests >= budget.limits.MaxAssetsPerRun || budget.totalBytes >= budget.limits.MaxAssetRunBytes {
 				truncated = true
 				assets = append(assets, archive.MiscAsset{
 					URL: assetURL, Kind: reference.kind, Status: "skipped",
@@ -1101,7 +1183,7 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 		}
 
 		if resource.Status == "archived" && reference.kind == "stylesheet" && isCSSAsset(assetURL, resource.ContentType) {
-			cssURLs, cssTruncated := cssImageURLs(string(resource.Content))
+			cssURLs, cssTruncated := cssImageURLs(string(resource.Content), budget.limits.MaxAssetsPerRun)
 			if cssTruncated {
 				truncated = true
 			}
@@ -1112,7 +1194,7 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 				if _, exists := queued[key]; exists {
 					continue
 				}
-				if len(queue) >= maxAssetsPerRun {
+				if len(queue) >= budget.limits.MaxAssetsPerRun {
 					truncated = true
 					continue
 				}
@@ -1124,7 +1206,7 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 	return assets, truncated
 }
 
-func discoverMiscAssetReferences(document *gohtml.Node, pageURL *url.URL) ([]assetReference, bool) {
+func discoverMiscAssetReferences(document *gohtml.Node, pageURL *url.URL, limit int) ([]assetReference, bool) {
 	var references []assetReference
 	seen := make(map[string]struct{})
 	truncated := false
@@ -1136,7 +1218,7 @@ func discoverMiscAssetReferences(document *gohtml.Node, pageURL *url.URL) ([]ass
 			if _, exists := seen[key]; exists {
 				return
 			}
-			if len(references) >= maxAssetsPerRun {
+			if len(references) >= limit {
 				truncated = true
 				return
 			}
@@ -1145,7 +1227,11 @@ func discoverMiscAssetReferences(document *gohtml.Node, pageURL *url.URL) ([]ass
 		}
 	}
 	addSrcset := func(value, kind string) {
-		for _, rawURL := range parseSrcset(value) {
+		urls := parseSrcset(value, limit+1)
+		if len(urls) > limit {
+			truncated = true
+		}
+		for _, rawURL := range urls {
 			add(rawURL, kind)
 		}
 	}
@@ -1199,7 +1285,7 @@ func discoverMiscAssetReferences(document *gohtml.Node, pageURL *url.URL) ([]ass
 	return references, truncated
 }
 
-func parseSrcset(value string) []string {
+func parseSrcset(value string, limit int) []string {
 	var urls []string
 	for index := 0; index < len(value); {
 		for index < len(value) && (value[index] == ',' || value[index] == ' ' || value[index] == '\t' || value[index] == '\n' || value[index] == '\r' || value[index] == '\f') {
@@ -1217,7 +1303,7 @@ func parseSrcset(value string) []string {
 		candidate = strings.TrimRight(candidate, ",")
 		if candidate != "" && !strings.HasPrefix(strings.ToLower(candidate), "data:") {
 			urls = append(urls, candidate)
-			if len(urls) >= maxAssetsPerRun {
+			if len(urls) >= limit {
 				break
 			}
 		}
@@ -1233,12 +1319,12 @@ func parseSrcset(value string) []string {
 	return urls
 }
 
-func cssImageURLs(content string) ([]string, bool) {
+func cssImageURLs(content string, limit int) ([]string, bool) {
 	content = cssCommentPattern.ReplaceAllString(content, "")
-	matches := cssURLPattern.FindAllStringSubmatch(content, maxAssetsPerRun+1)
-	truncated := len(matches) > maxAssetsPerRun
+	matches := cssURLPattern.FindAllStringSubmatch(content, limit+1)
+	truncated := len(matches) > limit
 	if truncated {
-		matches = matches[:maxAssetsPerRun]
+		matches = matches[:limit]
 	}
 	var urls []string
 	for _, match := range matches {
@@ -1314,7 +1400,9 @@ func assetReferenceKey(reference assetReference) string {
 func miscAssetCaptureStatus(assets []archive.MiscAsset, truncated bool) string {
 	archived := 0
 	for _, asset := range assets {
-		if asset.Status == "archived" {
+		if asset.Status == "excluded" {
+			continue
+		} else if asset.Status == "archived" {
 			archived++
 		} else {
 			truncated = true
@@ -1362,28 +1450,35 @@ func extractPageName(rawHTML []byte) (string, string) {
 		switch tokenType {
 		case gohtml.StartTagToken, gohtml.SelfClosingTagToken:
 			tagName, _ := tokenizer.TagName()
-			switch strings.ToLower(string(tagName)) {
+			tag := strings.ToLower(string(tagName))
+			switch tag {
 			case "head":
 				inHead = true
 				continue
 			case "body":
 				inHead = false
 			}
-			if !inHead || !strings.EqualFold(string(tagName), "page-meta") {
+			if !inHead || (tag != "page-meta" && tag != "meta") {
 				continue
 			}
 
-			pageMetaCount++
 			name := ""
+			metaName := ""
 			for {
 				key, value, more := tokenizer.TagAttr()
 				if strings.EqualFold(string(key), "data-internal-page-name") {
 					name = string(value)
+				} else if strings.EqualFold(string(key), "name") {
+					metaName = string(value)
 				}
 				if !more {
 					break
 				}
 			}
+			if tag == "meta" && !strings.EqualFold(metaName, "page-meta") {
+				continue
+			}
+			pageMetaCount++
 			if pageMetaCount > 1 {
 				return "", "multiple page-meta elements in HTML head"
 			}

@@ -7,6 +7,9 @@ import (
 
 var (
 	javascriptURLPattern  = regexp.MustCompile(`(?i)["']((?:(?:https?:)?//|/|\./|\.\./)?[^"'\\\s]+\.m?js(?:\?[^"'\\\s]*)?)["']`)
+	jsFilenameField       = regexp.MustCompile(`(?i)(?:^|[,{])\s*(?:["']?filename["']?)\s*:\s*$`)
+	jsConcatArgument      = regexp.MustCompile(`\.concat\s*\([^()]*$`)
+	jsLiteralImport       = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_$])(?:import|require|Worker|SharedWorker|importScripts)\s*\(\s*$`)
 	sourceMapLinePattern  = regexp.MustCompile(`(?m)//[#@]\s*sourceMappingURL\s*=\s*([^\s]+)`)
 	sourceMapBlockPattern = regexp.MustCompile(`/\*[#@]\s*sourceMappingURL\s*=\s*([^*]+)\*/`)
 )
@@ -24,7 +27,7 @@ func ScanJavaScript(content []byte, limit int) JavaScriptReferences {
 		return result
 	}
 
-	result.Bundles, result.Truncated = uniqueMatches(javascriptURLPattern, content, limit)
+	result.Bundles, result.Truncated = uniqueBundleMatches(content, limit)
 	lineMaps, lineTruncated := uniqueMatches(sourceMapLinePattern, content, limit)
 	blockMaps, blockTruncated := uniqueMatches(sourceMapBlockPattern, content, limit)
 	for i := range lineMaps {
@@ -37,6 +40,54 @@ func ScanJavaScript(content []byte, limit int) JavaScriptReferences {
 	result.SourceMaps, mapTruncated = mergeLimited(lineMaps, blockMaps, limit)
 	result.Truncated = result.Truncated || lineTruncated || blockTruncated || mapTruncated
 	return result
+}
+
+func uniqueBundleMatches(content []byte, limit int) ([]string, bool) {
+	results := make([]string, 0)
+	seen := make(map[string]struct{})
+	offset := 0
+	for offset < len(content) {
+		location := javascriptURLPattern.FindSubmatchIndex(content[offset:])
+		if location == nil {
+			break
+		}
+		start := offset + location[0]
+		end := offset + location[1]
+		value := string(content[offset+location[2] : offset+location[3]])
+		offset = end
+		if !isBundleReference(content, start, end, value) {
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		if len(results) >= limit {
+			return results, true
+		}
+		seen[value] = struct{}{}
+		results = append(results, value)
+	}
+	return results, false
+}
+
+func isBundleReference(content []byte, start, end int, value string) bool {
+	for end < len(content) && (content[end] == ' ' || content[end] == '\t' || content[end] == '\r' || content[end] == '\n') {
+		end++
+	}
+	if end < len(content) && content[end] == ':' {
+		return false
+	}
+	contextStart := max(0, start-256)
+	prefix := content[contextStart:start]
+	if jsFilenameField.Match(prefix) || jsConcatArgument.Match(prefix) {
+		return false
+	}
+	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, "./") ||
+		strings.HasPrefix(value, "../") || strings.HasPrefix(strings.ToLower(value), "https://") ||
+		strings.HasPrefix(strings.ToLower(value), "http://") {
+		return true
+	}
+	return jsLiteralImport.Match(prefix)
 }
 
 func uniqueMatches(pattern *regexp.Regexp, content []byte, limit int) ([]string, bool) {
