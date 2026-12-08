@@ -120,6 +120,9 @@ those require an authorized account and `ROBLOX_AUTH_COOKIE`. Set both
 `--page-key` and `--access-profile` (or `PAGE_KEY` and
 `ACCESS_PROFILE`) to target one entry instead. `--max-concurrency` /
 `MAX_CONCURRENCY` sets the global page/profile run limit and defaults to `1`.
+`--max-asset-concurrency` / `MAX_ASSET_CONCURRENCY` limits concurrent asset
+requests per page run (default `4`; set to `1` for sequential fetching).
+With multiple page runs, total concurrency can reach the product of both limits.
 The asset allowlist includes `www.roblox.com`, `js.rbxcdn.com`,
 `css.rbxcdn.com`, and `sourcemaps.rbxcdn.com`; add other explicitly authorized
 asset hosts to `config/page-registry.json` as needed.

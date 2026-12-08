@@ -41,6 +41,7 @@ type CrawlLimits struct {
 	MaxBundleReferencesPerPage int
 	MaxAssetResponseBytes      int64
 	MaxAssetRunBytes           int64
+	MaxAssetConcurrency        int
 }
 
 func (limits CrawlLimits) resolved() (CrawlLimits, error) {
@@ -56,8 +57,12 @@ func (limits CrawlLimits) resolved() (CrawlLimits, error) {
 	if limits.MaxAssetRunBytes == 0 {
 		limits.MaxAssetRunBytes = maxAssetRunBytes
 	}
+	if limits.MaxAssetConcurrency == 0 {
+		limits.MaxAssetConcurrency = 4
+	}
 	if limits.MaxAssetsPerRun < 1 || limits.MaxAssetsPerRun == int(^uint(0)>>1) ||
 		limits.MaxBundleReferencesPerPage < 1 ||
+		limits.MaxAssetConcurrency < 1 ||
 		limits.MaxAssetResponseBytes < 1 || limits.MaxAssetResponseBytes == int64(^uint64(0)>>1) ||
 		limits.MaxAssetRunBytes < 1 || limits.MaxAssetRunBytes == int64(^uint64(0)>>1) {
 		return CrawlLimits{}, fmt.Errorf("crawl limits must be positive and below their maximum integer values")
@@ -152,7 +157,7 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 
 	attemptStartedAt := time.Now().UTC()
 	attemptCrawlID := attemptStartedAt.Format("20060102T150405.000000000Z")
-	glog.V(51).Infof("Page run started page=%q profile=%s attempt=%s max_assets=%d max_bundle_references=%d max_asset_response_bytes=%d max_asset_run_bytes=%d", page.Key, page.AccessProfile, attemptCrawlID, limits.MaxAssetsPerRun, limits.MaxBundleReferencesPerPage, limits.MaxAssetResponseBytes, limits.MaxAssetRunBytes)
+	glog.V(51).Infof("Page run started page=%q profile=%s attempt=%s max_assets=%d max_bundle_references=%d max_asset_response_bytes=%d max_asset_run_bytes=%d max_asset_concurrency=%d", page.Key, page.AccessProfile, attemptCrawlID, limits.MaxAssetsPerRun, limits.MaxBundleReferencesPerPage, limits.MaxAssetResponseBytes, limits.MaxAssetRunBytes, limits.MaxAssetConcurrency)
 	var requestedURL string
 	defer func() {
 		if runErr == nil {
@@ -525,9 +530,13 @@ func mergeStrings(existing, added []string) []string {
 }
 
 type assetCaptureBudget struct {
+	mu         sync.Mutex
+	cond       *sync.Cond
 	requests   int
 	totalBytes int64
+	reserved   int64
 	fetched    map[string]fetchedResource
+	inflight   map[string]bool
 	limits     CrawlLimits
 }
 
@@ -548,7 +557,44 @@ type assetValidators struct {
 }
 
 func newAssetCaptureBudget(limits CrawlLimits) *assetCaptureBudget {
-	return &assetCaptureBudget{fetched: make(map[string]fetchedResource), limits: limits}
+	budget := &assetCaptureBudget{fetched: make(map[string]fetchedResource), inflight: make(map[string]bool), limits: limits}
+	budget.cond = sync.NewCond(&budget.mu)
+	return budget
+}
+
+type assetFetchJob struct {
+	url        string
+	validators *assetValidators
+}
+
+func prefetchAssets(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, headers nethttp.Header, budget *assetCaptureBudget, jobs []assetFetchJob) {
+	if budget.limits.MaxAssetConcurrency <= 1 || len(jobs) == 0 {
+		return
+	}
+	unique := make(map[string]bool, len(jobs))
+	queue := make([]assetFetchJob, 0, len(jobs))
+	for _, job := range jobs {
+		if !unique[job.url] {
+			unique[job.url] = true
+			queue = append(queue, job)
+		}
+	}
+	work := make(chan assetFetchJob)
+	var workers sync.WaitGroup
+	for range min(budget.limits.MaxAssetConcurrency, len(queue)) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for job := range work {
+				fetchAsset(ctx, site, page, pageURL, headers, job.url, budget, job.validators)
+			}
+		}()
+	}
+	for _, job := range queue {
+		work <- job
+	}
+	close(work)
+	workers.Wait()
 }
 
 type bundleWorkItem struct {
@@ -613,7 +659,26 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 	}
 
 	sourceMapReferences := make([][]string, 0, len(queue))
+	batchEnd := 0
 	for index := 0; index < len(queue); index++ {
+		if index == batchEnd {
+			batchEnd = len(queue)
+			var jobs []assetFetchJob
+			for _, pending := range queue[index:batchEnd] {
+				parsed, err := url.Parse(pending.reference.URL)
+				if pending.reference.PolicyStatus != "allowed" || err != nil ||
+					(page.AccessProfile == registry.Authenticated && parsed.Scheme != "https") ||
+					pending.depth > maxBundleRecursionDepth {
+					continue
+				}
+				var conditional *assetValidators
+				if validator, ok := previousValidators[pending.reference.URL]; ok && (validator.ETag != "" || validator.LastModified != "") {
+					conditional = &assetValidators{etag: validator.ETag, lastModified: validator.LastModified}
+				}
+				jobs = append(jobs, assetFetchJob{url: pending.reference.URL, validators: conditional})
+			}
+			prefetchAssets(ctx, site, page, pageURL, pageHeaders, budget, jobs)
+		}
 		item := queue[index]
 		delete(queued, item.reference.URL)
 		bundleMetadata := archive.BundleMetadata{
@@ -782,6 +847,31 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 	recoveredSources := make([]archive.RecoveredSource, 0)
 	sourceMapCache := make(map[string]sourceMapResult)
 	sourceMapRequests := 0
+	var mapJobs []assetFetchJob
+	seenMapJobs := make(map[string]bool)
+	for bundleIndex, references := range sourceMapReferences {
+		baseURL, _ := url.Parse(bundles[bundleIndex].ResponseURL)
+		if baseURL == nil {
+			baseURL, _ = url.Parse(bundles[bundleIndex].URL)
+		}
+		for _, rawMapURL := range references {
+			resolved, err := normalizeBundleURL(baseURL, rawMapURL)
+			if err != nil || !site.AllowsAssetURL(resolved) {
+				continue
+			}
+			parsed, _ := url.Parse(resolved)
+			if page.AccessProfile == registry.Authenticated && parsed.Scheme != "https" {
+				continue
+			}
+			retrieval, err := site.SourceMapRetrievalURL(resolved)
+			if err != nil || seenMapJobs[retrieval] || len(mapJobs) >= budget.limits.MaxAssetsPerRun {
+				continue
+			}
+			seenMapJobs[retrieval] = true
+			mapJobs = append(mapJobs, assetFetchJob{url: retrieval})
+		}
+	}
+	prefetchAssets(ctx, site, page, pageURL, pageHeaders, budget, mapJobs)
 	for bundleIndex := range bundles {
 		bundleMetadata := &bundles[bundleIndex]
 		references := sourceMapReferences[bundleIndex]
@@ -935,17 +1025,11 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	cacheHit := false
 	if glog.V(52) {
 		defer func() {
-			glog.Infof("Asset result page=%q profile=%s %s status=%s response_status=%d bytes=%d conditional=%t cached=%t requests=%d total_bytes=%d error=%q", page.Key, page.AccessProfile, crawlerhttp.DescribeTarget(assetURL), result.Status, result.ResponseCode, len(result.Content), validators != nil, cacheHit, budget.requests, budget.totalBytes, result.Error)
+			budget.mu.Lock()
+			requests, totalBytes := budget.requests, budget.totalBytes
+			budget.mu.Unlock()
+			glog.Infof("Asset result page=%q profile=%s %s status=%s response_status=%d bytes=%d conditional=%t cached=%t requests=%d total_bytes=%d error=%q", page.Key, page.AccessProfile, crawlerhttp.DescribeTarget(assetURL), result.Status, result.ResponseCode, len(result.Content), validators != nil, cacheHit, requests, totalBytes, result.Error)
 		}()
-	}
-	if cached, exists := budget.fetched[assetURL]; exists {
-		cacheHit = true
-		return cached
-	}
-	if budget.requests >= budget.limits.MaxAssetsPerRun || budget.totalBytes >= budget.limits.MaxAssetRunBytes {
-		resource := fetchedResource{Status: "skipped", Error: "per-run asset request or byte limit reached"}
-		budget.fetched[assetURL] = resource
-		return resource
 	}
 	parsedURL, err := url.Parse(assetURL)
 	if err != nil || !site.AllowsAssetURL(assetURL) {
@@ -953,13 +1037,6 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	}
 	if page.AccessProfile == registry.Authenticated && parsedURL.Scheme != "https" {
 		return fetchedResource{Status: "rejected", Error: "authenticated profile requires HTTPS assets"}
-	}
-
-	budget.requests++
-	remainingBytes := budget.limits.MaxAssetRunBytes - budget.totalBytes
-	responseLimit := budget.limits.MaxAssetResponseBytes
-	if remainingBytes < responseLimit {
-		responseLimit = remainingBytes
 	}
 	headers := make(nethttp.Header)
 	if page.Locale != "" {
@@ -981,6 +1058,60 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		}
 	}
 
+	budget.mu.Lock()
+	stopWake := context.AfterFunc(ctx, func() {
+		budget.mu.Lock()
+		budget.cond.Broadcast()
+		budget.mu.Unlock()
+	})
+	defer stopWake()
+	var responseLimit, reservation int64
+	for {
+		if cached, exists := budget.fetched[assetURL]; exists {
+			budget.mu.Unlock()
+			cacheHit = true
+			return cached
+		}
+		if ctx.Err() != nil {
+			budget.mu.Unlock()
+			return fetchedResource{Status: "skipped", Error: "crawl context canceled"}
+		}
+		if budget.inflight[assetURL] {
+			budget.cond.Wait()
+			continue
+		}
+		remaining := budget.limits.MaxAssetRunBytes - budget.totalBytes
+		if budget.requests >= budget.limits.MaxAssetsPerRun || remaining <= 0 {
+			resource := fetchedResource{Status: "skipped", Error: "per-run asset request or byte limit reached"}
+			budget.fetched[assetURL] = resource
+			budget.mu.Unlock()
+			return resource
+		}
+		available := remaining - budget.reserved
+		desired := budget.limits.MaxAssetResponseBytes + 1
+		if budget.reserved > 0 && available < desired {
+			budget.cond.Wait()
+			continue
+		}
+		reservation = min(desired, available)
+		responseLimit = min(budget.limits.MaxAssetResponseBytes, available)
+		budget.reserved += reservation
+		budget.requests++
+		budget.inflight[assetURL] = true
+		break
+	}
+	budget.mu.Unlock()
+	var bytesRead int64
+	defer func() {
+		budget.mu.Lock()
+		budget.reserved -= reservation
+		budget.totalBytes += bytesRead
+		delete(budget.inflight, assetURL)
+		budget.fetched[assetURL] = result
+		budget.cond.Broadcast()
+		budget.mu.Unlock()
+	}()
+
 	response, requestErr := crawlerhttp.DoWithRedirectPolicy(
 		ctx,
 		nethttp.MethodGet,
@@ -996,9 +1127,7 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		},
 	)
 	if requestErr != nil {
-		resource := fetchedResource{Status: "failed", Error: "asset request failed"}
-		budget.fetched[assetURL] = resource
-		return resource
+		return fetchedResource{Status: "failed", Error: "asset request failed"}
 	}
 	defer response.Body.Close()
 
@@ -1014,7 +1143,6 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	if response.Request == nil || !site.AllowsAssetURL(response.Request.URL.String()) {
 		resource.Status = "failed"
 		resource.Error = "asset final URL is outside the asset-domain allowlist"
-		budget.fetched[assetURL] = resource
 		return resource
 	}
 	if response.StatusCode == nethttp.StatusNotModified {
@@ -1024,7 +1152,6 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		} else {
 			resource.Status = "not_modified"
 		}
-		budget.fetched[assetURL] = resource
 		return resource
 	}
 	if response.StatusCode != nethttp.StatusOK {
@@ -1033,27 +1160,23 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		if response.StatusCode >= 300 && response.StatusCode < 400 {
 			resource.Error = "asset redirect was blocked by the asset-domain policy"
 		}
-		budget.fetched[assetURL] = resource
 		return resource
 	}
 	content, readErr := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
-	budget.totalBytes += int64(len(content))
+	bytesRead = int64(len(content))
 	if readErr != nil {
 		resource.Status = "failed"
 		resource.Error = "asset response could not be read"
-		budget.fetched[assetURL] = resource
 		return resource
 	}
 	if int64(len(content)) > responseLimit {
 		resource.Status = "failed"
 		resource.Error = "asset response exceeded the configured size limit"
-		budget.fetched[assetURL] = resource
 		return resource
 	}
 
 	resource.Status = "archived"
 	resource.Content = content
-	budget.fetched[assetURL] = resource
 	return resource
 }
 
@@ -1155,7 +1278,19 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 
 	assets := make([]archive.MiscAsset, 0, len(queue))
 	seenURLs := make(map[string]struct{}, len(queue))
+	batchEnd := 0
 	for index := 0; index < len(queue); index++ {
+		if index == batchEnd {
+			batchEnd = len(queue)
+			var jobs []assetFetchJob
+			for _, pending := range queue[index:batchEnd] {
+				assetURL, err := resolveAssetURL(pending.baseURL, pending.rawURL, site)
+				if err == nil {
+					jobs = append(jobs, assetFetchJob{url: assetURL})
+				}
+			}
+			prefetchAssets(ctx, site, page, pageURL, pageHeaders, budget, jobs)
+		}
 		reference := queue[index]
 		assetURL, err := resolveAssetURL(reference.baseURL, reference.rawURL, site)
 		if err != nil {

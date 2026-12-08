@@ -30,6 +30,9 @@ var (
 	// MaxConcurrency limits concurrent enabled page/profile runs.
 	MaxConcurrency = flag.Int("max-concurrency", 1, "Maximum number of concurrent page/profile runs. (environment variable: MAX_CONCURRENCY)")
 
+	// MaxAssetConcurrency limits simultaneous asset requests per page run.
+	MaxAssetConcurrency = flag.Int("max-asset-concurrency", 4, "Maximum concurrent asset requests per page run. (environment variable: MAX_ASSET_CONCURRENCY)")
+
 	// MaxAssetsPerRun bounds unique asset requests and recursive discovery.
 	MaxAssetsPerRun = flag.Int("max-assets-per-run", 100, "Maximum asset requests and discovered assets per page run. (environment variable: MAX_ASSETS_PER_RUN)")
 
@@ -97,6 +100,7 @@ const FlagsUsageString string = `
 	[-h|--help] [--interval[=5m]] [--pulse]
 	[--page-registry[=config/page-registry.json]] [--page-name-map[=config/path-page-names.json]]
 	[--page-key[=]] [--access-profile[=]] [--max-concurrency[=1]] [--archive-root[=archive]] [--git-integration-enabled[=false]]
+	[--max-asset-concurrency[=4]]
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]
 	[--github-integration-enabled[=false]] [--github-remote-url[=]] [--github-username[=]] [--github-ssh-key-path[=]]

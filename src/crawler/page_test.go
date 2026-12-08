@@ -780,6 +780,11 @@ func TestRunPageHonorsConfiguredCrawlLimits(t *testing.T) {
 	}); err == nil {
 		t.Fatal("negative limits should be rejected")
 	}
+	if err := RunPageWithOptions(context.Background(), site, page, t.TempDir(), RunOptions{
+		Limits: CrawlLimits{MaxAssetConcurrency: -1},
+	}); err == nil {
+		t.Fatal("negative asset concurrency should be rejected")
+	}
 }
 
 func TestRunPageRecursivelyArchivesBundlesSourceMapsAndRecoveredSources(t *testing.T) {
@@ -1191,6 +1196,7 @@ func TestRunPageRecordsDisallowedSourceMapWithoutRequestingIt(t *testing.T) {
 
 func TestRunPageCapturesBoundedMiscAssetsAndCSSImages(t *testing.T) {
 	requested := make(map[string]int)
+	var requestedMu sync.Mutex
 	assets := map[string]string{
 		"/app.js":          "application/javascript",
 		"/styles/main.css": "text/css",
@@ -1199,7 +1205,9 @@ func TestRunPageCapturesBoundedMiscAssetsAndCSSImages(t *testing.T) {
 		"/images/bg.jpg":   "image/jpeg",
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedMu.Lock()
 		requested[r.URL.Path]++
+		requestedMu.Unlock()
 		if r.URL.Path == "/" {
 			w.Header().Set("Content-Type", "text/html")
 			_, _ = w.Write([]byte(`<html><head><script src="/app.js"></script><link rel="stylesheet" href="/styles/main.css"></head><body><img srcset="/images/one.png 1x, /images/two.webp 2x"></body></html>`))
@@ -1225,6 +1233,8 @@ func TestRunPageCapturesBoundedMiscAssetsAndCSSImages(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	requestedMu.Lock()
+	defer requestedMu.Unlock()
 	_, metadata := readSnapshotMetadata(t, archiveRoot)
 	if metadata.MiscAssetCaptureStatus != "complete" || metadata.MiscAssetCaptureTruncated {
 		t.Fatalf("asset capture status = %q, truncated = %t", metadata.MiscAssetCaptureStatus, metadata.MiscAssetCaptureTruncated)
@@ -1355,7 +1365,7 @@ func isFalseChange(value *bool) bool {
 }
 
 func TestRunPageCapsMiscAssetRequests(t *testing.T) {
-	var assetRequests int
+	var assetRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			w.Header().Set("Content-Type", "text/html")
@@ -1368,7 +1378,7 @@ func TestRunPageCapsMiscAssetRequests(t *testing.T) {
 			_, _ = w.Write([]byte(page.String()))
 			return
 		}
-		assetRequests++
+		assetRequests.Add(1)
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write([]byte("image"))
 	}))
@@ -1381,11 +1391,175 @@ func TestRunPageCapsMiscAssetRequests(t *testing.T) {
 	}
 
 	_, metadata := readSnapshotMetadata(t, archiveRoot)
-	if assetRequests != maxAssetsPerRun {
-		t.Fatalf("asset requests = %d; want maximum %d", assetRequests, maxAssetsPerRun)
+	if got := assetRequests.Load(); got != maxAssetsPerRun {
+		t.Fatalf("asset requests = %d; want maximum %d", got, maxAssetsPerRun)
 	}
 	if !metadata.MiscAssetCaptureTruncated || metadata.MiscAssetCaptureStatus != "partial" {
 		t.Fatalf("asset capture metadata = %#v; want truncated partial capture", metadata)
+	}
+}
+
+func TestRunPageConcurrentAssetFetches(t *testing.T) {
+	for _, kind := range []string{"bundles", "source maps", "misc assets"} {
+		t.Run(kind, func(t *testing.T) {
+			var active, peak atomic.Int32
+			var sharedRequests atomic.Int32
+			gate := make(chan struct{})
+			var release sync.Once
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/" {
+					w.Header().Set("Content-Type", "text/html")
+					if kind == "misc assets" {
+						_, _ = w.Write([]byte(`<html><head></head><body><img src="/1.png"><img src="/2.png"><img src="/3.png"></body></html>`))
+					} else {
+						_, _ = w.Write([]byte(`<html><head><meta name="page-meta" data-internal-page-name="Home"><script src="/1.js"></script><script src="/2.js"></script><script src="/3.js"></script></head></html>`))
+					}
+					return
+				}
+				target := (kind == "bundles" && strings.HasSuffix(r.URL.Path, ".js")) ||
+					(kind == "source maps" && strings.HasSuffix(r.URL.Path, ".map")) ||
+					(kind == "misc assets" && strings.HasSuffix(r.URL.Path, ".png"))
+				if target {
+					now := active.Add(1)
+					for old := peak.Load(); now > old && !peak.CompareAndSwap(old, now); old = peak.Load() {
+					}
+					if now == 2 {
+						release.Do(func() { close(gate) })
+					}
+					select {
+					case <-gate:
+					case <-time.After(5 * time.Second):
+					}
+					defer active.Add(-1)
+				}
+				switch {
+				case strings.HasSuffix(r.URL.Path, ".js"):
+					w.Header().Set("Content-Type", "application/javascript")
+					if kind == "source maps" {
+						name := "shared.map"
+						if r.URL.Path == "/3.js" {
+							name = "other.map"
+						}
+						_, _ = fmt.Fprintf(w, "//# sourceMappingURL=/%s\n", name)
+					} else {
+						_, _ = w.Write([]byte("window.ok = true;"))
+					}
+				case strings.HasSuffix(r.URL.Path, ".map"):
+					if r.URL.Path == "/shared.map" {
+						sharedRequests.Add(1)
+					}
+					_, _ = w.Write([]byte(`{"version":3,"sources":["src/test.ts"],"sourcesContent":["content"],"mappings":""}`))
+				default:
+					_, _ = w.Write([]byte("image"))
+				}
+			}))
+			defer server.Close()
+			site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", kind == "misc assets")
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := RunPageWithOptions(ctx, site, page, t.TempDir(), RunOptions{
+				Limits: CrawlLimits{MaxAssetConcurrency: 2},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := peak.Load(); got != 2 {
+				t.Fatalf("peak concurrent %s requests = %d; want 2", kind, got)
+			}
+			if kind == "source maps" && sharedRequests.Load() != 1 {
+				t.Fatalf("shared source map requests = %d; want 1", sharedRequests.Load())
+			}
+		})
+	}
+}
+
+func TestConcurrentAssetBudgetAndDeduplication(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte("abcd"))
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	pageURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits, err := (CrawlLimits{
+		MaxAssetConcurrency: 4, MaxAssetsPerRun: 3,
+		MaxAssetResponseBytes: 10, MaxAssetRunBytes: 12,
+	}).resolved()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := newAssetCaptureBudget(limits)
+	jobs := []assetFetchJob{
+		{url: server.URL + "/1"}, {url: server.URL + "/1"},
+		{url: server.URL + "/2"}, {url: server.URL + "/3"}, {url: server.URL + "/4"},
+	}
+	prefetchAssets(context.Background(), site, page, pageURL, nil, budget, jobs)
+	if requests.Load() != 3 || budget.requests != 3 || budget.totalBytes != 12 {
+		t.Fatalf("budget requests=%d network=%d bytes=%d; want 3, 3, 12", budget.requests, requests.Load(), budget.totalBytes)
+	}
+	archived, skipped := 0, 0
+	for _, result := range budget.fetched {
+		switch result.Status {
+		case "archived":
+			archived++
+		case "skipped":
+			skipped++
+		}
+	}
+	if archived != 3 || skipped != 1 {
+		t.Fatalf("budget results: archived=%d skipped=%d; want 3 and 1", archived, skipped)
+	}
+}
+
+func TestConcurrentAssetWaitCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	pageURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits, err := (CrawlLimits{
+		MaxAssetConcurrency: 2, MaxAssetResponseBytes: 10, MaxAssetRunBytes: 10,
+	}).resolved()
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := newAssetCaptureBudget(limits)
+	first := make(chan fetchedResource, 1)
+	go func() {
+		first <- fetchAsset(context.Background(), site, page, pageURL, nil, server.URL+"/first", budget, nil)
+	}()
+	<-started
+	ctx, cancel := context.WithCancel(context.Background())
+	second := make(chan fetchedResource, 1)
+	go func() {
+		second <- fetchAsset(ctx, site, page, pageURL, nil, server.URL+"/second", budget, nil)
+	}()
+	cancel()
+	select {
+	case result := <-second:
+		if result.Status != "skipped" {
+			t.Errorf("canceled fetch status = %q; want skipped", result.Status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("canceled fetch did not stop while waiting for the byte budget")
+	}
+	close(release)
+	if result := <-first; result.Status != "archived" {
+		t.Fatalf("first fetch = %#v; want archived", result)
+	}
+	if budget.requests != 1 {
+		t.Fatalf("requests = %d; want one", budget.requests)
 	}
 }
 
