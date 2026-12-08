@@ -30,6 +30,9 @@ var (
 	// ArchiveRoot is the directory where immutable page snapshots are written.
 	ArchiveRoot = flag.String("archive-root", "archive", "Path to the archive root. (environment variable: ARCHIVE_ROOT)")
 
+	// GitIntegrationEnabled initializes and commits completed archive runs to a local Git repository.
+	GitIntegrationEnabled = flag.Bool("git-integration-enabled", false, "Commit completed archive runs to a local Git repository. (environment variable: GIT_INTEGRATION_ENABLED)")
+
 	//// Unique Flags
 
 	//// Alerting
@@ -66,7 +69,7 @@ var (
 const FlagsUsageString string = `
 	[-h|--help] [--interval[=5m]] [--pulse]
 	[--page-registry[=config/page-registry.json]] [--page-name-map[=config/path-page-names.json]]
-	[--page-key[=]] [--access-profile[=]] [--archive-root[=archive]]
+	[--page-key[=]] [--access-profile[=]] [--archive-root[=archive]] [--git-integration-enabled[=false]]
 	[--cache-path[=]] [--clear-cache[=false]]
 	[--url[=]] [--asset-prefix-override[=]] [--build-id-override[=]] [--fetch-mode[=pages]]
 	[--sendgrid-api-key[=]] [--sendgrid-from[=]] [--sendgrid-from-email[=]] [--sendgrid-mailing-list[=]]

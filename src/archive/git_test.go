@@ -1,0 +1,115 @@
+package archive
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCommitPageRunInitializesRepositoryAndCommitsPageState(t *testing.T) {
+	setTestGitIdentity(t)
+	root := t.TempDir()
+	artifactPath := filepath.Join(root, "pages", "home", "run-1", "page.html")
+	if err := os.MkdirAll(filepath.Dir(artifactPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artifactPath, []byte("<html></html>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	state := testPageState("run-1")
+
+	if err := CommitPageRun(context.Background(), root, "archive home run-1", []string{artifactPath}, state); err != nil {
+		t.Fatal(err)
+	}
+	status := runGitTest(t, root, "status", "--porcelain")
+	if strings.TrimSpace(string(status)) != "" {
+		t.Fatalf("Git status after commit = %q; want clean", status)
+	}
+	message := runGitTest(t, root, "log", "-1", "--format=%s")
+	if strings.TrimSpace(string(message)) != "archive home run-1" {
+		t.Fatalf("commit message = %q", message)
+	}
+	persisted, err := ReadPageState(root, state.RegistryKey, state.AccessProfile)
+	if err != nil || persisted == nil || persisted.LastSuccessfulCrawlID != state.LastSuccessfulCrawlID {
+		t.Fatalf("committed page state = %#v, %v", persisted, err)
+	}
+}
+
+func TestCommitPageRunRollsBackStateAndIndexOnCommitFailure(t *testing.T) {
+	setTestGitIdentity(t)
+	root := t.TempDir()
+	firstArtifact := filepath.Join(root, "pages", "home", "run-1", "page.html")
+	if err := os.MkdirAll(filepath.Dir(firstArtifact), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(firstArtifact, []byte("first"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	firstState := testPageState("run-1")
+	if err := CommitPageRun(context.Background(), root, "archive run-1", []string{firstArtifact}, firstState); err != nil {
+		t.Fatal(err)
+	}
+
+	hookPath := filepath.Join(root, ".git", "hooks", "pre-commit")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	secondArtifact := filepath.Join(root, "pages", "home", "run-2", "page.html")
+	if err := os.MkdirAll(filepath.Dir(secondArtifact), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secondArtifact, []byte("second"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	secondState := testPageState("run-2")
+	if err := CommitPageRun(context.Background(), root, "archive run-2", []string{secondArtifact}, secondState); err == nil {
+		t.Fatal("CommitPageRun() error = nil; want pre-commit hook failure")
+	}
+
+	persisted, err := ReadPageState(root, firstState.RegistryKey, firstState.AccessProfile)
+	if err != nil || persisted == nil || persisted.LastSuccessfulCrawlID != "run-1" {
+		t.Fatalf("page state after failed commit = %#v, %v; want prior run-1 state", persisted, err)
+	}
+	staged := runGitTest(t, root, "diff", "--cached", "--quiet", "--exit-code")
+	if len(staged) != 0 {
+		t.Fatalf("unexpected staged diff output: %q", staged)
+	}
+	status := runGitTest(t, root, "status", "--porcelain")
+	if !strings.Contains(string(status), "?? pages/home/run-2/") ||
+		strings.Contains(string(status), "state/pages/home/unauthenticated.json") {
+		t.Fatalf("worktree after failed commit = %q; want only the uncommitted artifact", status)
+	}
+}
+
+func setTestGitIdentity(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+}
+
+func testPageState(crawlID string) PageState {
+	return PageState{
+		RegistryKey:            "home",
+		AccessProfile:          "unauthenticated",
+		LastSuccessfulCrawlID:  crawlID,
+		LastSuccessfulAt:       time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC),
+		CanonicalPageSHA256:    "page-digest-" + crawlID,
+		IdentityClassification: IdentityControl,
+	}
+}
+
+func runGitTest(t *testing.T, root string, args ...string) []byte {
+	t.Helper()
+	command := exec.Command("git", append([]string{"-C", root}, args...)...)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, output)
+	}
+	return output
+}

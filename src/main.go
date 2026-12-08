@@ -45,7 +45,9 @@ func main() {
 		glog.Fatalf("Error selecting page: %v", err)
 	}
 	work := func(ctx context.Context) error {
-		return crawler.RunPage(ctx, pageRegistry, page, *flags.ArchiveRoot)
+		return crawler.RunPageWithOptions(ctx, pageRegistry, page, *flags.ArchiveRoot, crawler.RunOptions{
+			GitIntegrationEnabled: *flags.GitIntegrationEnabled,
+		})
 	}
 
 	http.Setup()

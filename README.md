@@ -134,6 +134,13 @@ authentication cookie through `ROBLOX_AUTH_COOKIE` using a secure secret
 source. It is sent only over HTTPS and is not written to archive metadata or
 logs.
 
+Local Git archiving is optional. Enable it with
+`--git-integration-enabled` or `GIT_INTEGRATION_ENABLED=true`; the archive root
+must have Git installed and a configured `user.name` and `user.email`. The
+crawler initializes the archive root as its own repository and commits only
+completed page/profile runs. It refuses to use an archive root nested inside
+another repository or to commit when the Git index already has staged changes.
+
 ### Example: one-shot run
 
 ### Application flags and environment variables

@@ -7,6 +7,7 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("PAGE_KEY", PageKey)
 	getEnvironmentVariableOrFlag("ACCESS_PROFILE", AccessProfile)
 	getEnvironmentVariableOrFlag("ARCHIVE_ROOT", ArchiveRoot)
+	getEnvironmentVariableOrFlag("GIT_INTEGRATION_ENABLED", GitIntegrationEnabled)
 
 	getEnvironmentVariableOrFlag("ALERT_URL_BASE", AlertURLBase)
 	getEnvironmentVariableOrFlag("SEND_GRID_API_KEY", SendGridApiKey)

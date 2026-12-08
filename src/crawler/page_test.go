@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -177,6 +178,53 @@ func TestRunPageArchivesControlAndVariantIdentities(t *testing.T) {
 	}
 }
 
+func TestRunPageCommitsCompleteArchiveWhenGitIntegrationEnabled(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><page-meta data-internal-page-name="Home"></page-meta><script src="/app.js"></script></head><body>page</body></html>`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte("window.bundle = 'committed';"))
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPageWithOptions(context.Background(), site, page, archiveRoot, RunOptions{
+		GitIntegrationEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+	if err != nil || state == nil {
+		t.Fatalf("committed page state = %#v, %v", state, err)
+	}
+	committedMetadata := gitTestOutput(t, archiveRoot, "show", "HEAD:pages/test-page/unauthenticated/Home/"+state.LastSuccessfulCrawlID+"/metadata.json")
+	if !strings.Contains(string(committedMetadata), `"identity_classification": "control"`) {
+		t.Fatalf("committed page metadata = %s", committedMetadata)
+	}
+	pageMetadata := readSnapshotMetadataForCrawl(t, archiveRoot, state.LastSuccessfulCrawlID)
+	if len(pageMetadata.Bundles) != 1 {
+		t.Fatalf("committed bundle metadata = %#v", pageMetadata.Bundles)
+	}
+	committedBundle := gitTestOutput(t, archiveRoot, "show", "HEAD:"+filepath.ToSlash(pageMetadata.Bundles[0].ArchivePath))
+	if string(committedBundle) != "window.bundle = 'committed';" {
+		t.Fatalf("committed bundle = %q", committedBundle)
+	}
+	status := gitTestOutput(t, archiveRoot, "status", "--porcelain")
+	if strings.TrimSpace(string(status)) != "" {
+		t.Fatalf("archive Git status = %q; want clean", status)
+	}
+}
+
 func TestRunPageArchivesMissingIdentityAsMisc(t *testing.T) {
 	rawHTML := []byte("<html><head><title>Legacy</title></head><body>legacy page</body></html>")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -201,6 +249,16 @@ func TestRunPageArchivesMissingIdentityAsMisc(t *testing.T) {
 	if metadata.IdentityDiagnostic == "" {
 		t.Fatal("misc snapshot should retain the missing-identity diagnostic")
 	}
+}
+
+func gitTestOutput(t *testing.T, root string, args ...string) []byte {
+	t.Helper()
+	command := exec.Command("git", append([]string{"-C", root}, args...)...)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, output)
+	}
+	return output
 }
 
 func TestRunPageFetchesAndArchivesOnlyAllowlistedBundles(t *testing.T) {

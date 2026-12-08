@@ -28,6 +28,10 @@ import (
 
 const maxPageResponseBytes = 10 << 20
 
+type RunOptions struct {
+	GitIntegrationEnabled bool
+}
+
 const (
 	maxAssetResponseBytes      = 10 << 20
 	maxAssetRunBytes           = 50 << 20
@@ -42,6 +46,10 @@ var (
 )
 
 func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string) error {
+	return RunPageWithOptions(ctx, site, page, archiveRoot, RunOptions{})
+}
+
+func RunPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions) error {
 	unlock := lockPageRun(page)
 	defer unlock()
 
@@ -196,7 +204,8 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 	}
 	changeSignals, nextState := archive.ComparePage(previousState, metadata, rawHTML)
 	metadata.ChangeSignals = changeSignals
-	if _, err := archive.WritePage(archiveRoot, metadata, rawHTML, metadata.MiscAssets...); err != nil {
+	pageSnapshotPath, err := archive.WritePage(archiveRoot, metadata, rawHTML, metadata.MiscAssets...)
+	if err != nil {
 		return fmt.Errorf("archive page %q: %w", page.Key, err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -210,11 +219,38 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 		(page.ArchiveMiscAssets && classification == archive.IdentityMisc && metadata.MiscAssetCaptureStatus != "complete") {
 		return fmt.Errorf("page archived with incomplete bundle or source-map capture; last-success state not advanced")
 	}
-	if err := archive.WritePageState(archiveRoot, nextState); err != nil {
+	if options.GitIntegrationEnabled {
+		paths := pageRunGitPaths(page, metadata, pageSnapshotPath)
+		message := fmt.Sprintf("Archive page %s (%s) crawl %s", page.Key, page.AccessProfile, metadata.CrawlID)
+		if err := archive.CommitPageRun(ctx, archiveRoot, message, paths, nextState); err != nil {
+			return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)
+		}
+	} else if err := archive.WritePageState(archiveRoot, nextState); err != nil {
 		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
 	}
 
 	return nil
+}
+
+func pageRunGitPaths(page registry.Page, metadata archive.PageMetadata, pageSnapshotPath string) []string {
+	paths := []string{pageSnapshotPath}
+	for _, bundleMetadata := range metadata.Bundles {
+		if bundleMetadata.ArchivePath != "" {
+			paths = append(paths, filepath.Dir(filepath.FromSlash(bundleMetadata.ArchivePath)))
+		}
+	}
+	if metadata.SourceTreePath != "" {
+		paths = append(paths, metadata.SourceTreePath)
+	}
+	for _, asset := range metadata.MiscAssets {
+		if asset.Status == "archived" {
+			paths = append(paths, filepath.Join(
+				"assets", page.Key, page.AccessProfile, "misc", metadata.CrawlID,
+			))
+			break
+		}
+	}
+	return paths
 }
 
 func discoverBundleReferences(site *registry.Registry, pageURL *url.URL, document *gohtml.Node) ([]archive.BundleReference, bool) {
