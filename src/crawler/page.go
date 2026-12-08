@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/golang/glog"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/archive"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/bundle"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/html"
@@ -29,7 +30,9 @@ import (
 const maxPageResponseBytes = 10 << 20
 
 type RunOptions struct {
-	GitIntegrationEnabled bool
+	GitIntegrationEnabled    bool
+	GitHubIntegrationEnabled bool
+	GitHubConfig             archive.GitHubConfig
 }
 
 const (
@@ -52,6 +55,15 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 func RunPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions) error {
 	unlock := lockPageRun(page)
 	defer unlock()
+
+	if options.GitHubIntegrationEnabled {
+		if !options.GitIntegrationEnabled {
+			return fmt.Errorf("GitHub integration requires local Git integration")
+		}
+		if err := archive.ValidateGitHubConfig(options.GitHubConfig); err != nil {
+			return fmt.Errorf("invalid GitHub integration configuration: %w", err)
+		}
+	}
 
 	previousState, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
 	if err != nil {
@@ -224,6 +236,26 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		message := fmt.Sprintf("Archive page %s (%s) crawl %s", page.Key, page.AccessProfile, metadata.CrawlID)
 		if err := archive.CommitPageRun(ctx, archiveRoot, message, paths, nextState); err != nil {
 			return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)
+		}
+		if options.GitHubIntegrationEnabled {
+			status := archive.GitHubSyncStatus{
+				RegistryKey:   page.Key,
+				AccessProfile: page.AccessProfile,
+				CrawlID:       metadata.CrawlID,
+				RemoteURL:     options.GitHubConfig.RemoteURL,
+				Status:        "succeeded",
+				AttemptedAt:   time.Now().UTC(),
+			}
+			commitSHA, pushErr := archive.PushGitHub(ctx, archiveRoot, options.GitHubConfig)
+			status.CommitSHA = commitSHA
+			if pushErr != nil {
+				status.Status = "failed"
+				status.Error = pushErr.Error()
+				glog.Warningf("Local archive commit %s succeeded, but GitHub sync failed for page %s (%s): %v", commitSHA, page.Key, page.AccessProfile, pushErr)
+			}
+			if err := archive.WriteGitHubSyncStatus(archiveRoot, status); err != nil {
+				glog.Warningf("Could not write GitHub sync status for page %s (%s) crawl %s: %v", page.Key, page.AccessProfile, metadata.CrawlID, err)
+			}
 		}
 	} else if err := archive.WritePageState(archiveRoot, nextState); err != nil {
 		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)

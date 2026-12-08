@@ -245,8 +245,39 @@ func restoreStateFile(path string, previous []byte, existed bool) error {
 }
 
 func runGit(ctx context.Context, root string, args ...string) ([]byte, error) {
+	return runGitWithEnv(ctx, root, nil, args...)
+}
+
+func runGitWithEnv(ctx context.Context, root string, extraEnv []string, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, "git", args...)
 	command.Dir = root
+	if len(extraEnv) > 0 {
+		overrides := make(map[string]string, len(extraEnv))
+		for _, entry := range extraEnv {
+			name, value, ok := strings.Cut(entry, "=")
+			if !ok || name == "" {
+				return nil, fmt.Errorf("invalid Git environment override %q", name)
+			}
+			overrides[name] = value
+		}
+		environment := make([]string, 0, len(os.Environ())+len(overrides))
+		for _, entry := range os.Environ() {
+			name, _, ok := strings.Cut(entry, "=")
+			if !ok {
+				continue
+			}
+			if value, overridden := overrides[name]; overridden {
+				environment = append(environment, name+"="+value)
+				delete(overrides, name)
+			} else {
+				environment = append(environment, entry)
+			}
+		}
+		for name, value := range overrides {
+			environment = append(environment, name+"="+value)
+		}
+		command.Env = environment
+	}
 	output, err := command.CombinedOutput()
 	if err != nil {
 		details := strings.TrimSpace(string(output))

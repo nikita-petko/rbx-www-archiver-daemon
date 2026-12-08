@@ -33,6 +33,18 @@ var (
 	// GitIntegrationEnabled initializes and commits completed archive runs to a local Git repository.
 	GitIntegrationEnabled = flag.Bool("git-integration-enabled", false, "Commit completed archive runs to a local Git repository. (environment variable: GIT_INTEGRATION_ENABLED)")
 
+	// GitHubIntegrationEnabled pushes successful local archive commits to GitHub.
+	GitHubIntegrationEnabled = flag.Bool("github-integration-enabled", false, "Push successful local archive commits to GitHub. (environment variable: GITHUB_INTEGRATION_ENABLED)")
+
+	// GitHubRemoteURL is the HTTPS or SSH URL of the GitHub repository.
+	GitHubRemoteURL = flag.String("github-remote-url", "", "GitHub repository remote URL. (environment variable: GITHUB_REMOTE_URL)")
+
+	// GitHubUsername is used for HTTPS GitHub authentication.
+	GitHubUsername = flag.String("github-username", "", "GitHub username for HTTPS authentication. (environment variable: GITHUB_USERNAME)")
+
+	// GitHubSSHKeyPath is the private-key path used for SSH GitHub authentication.
+	GitHubSSHKeyPath = flag.String("github-ssh-key-path", "", "Path to the private SSH key for GitHub authentication. (environment variable: GITHUB_SSH_KEY_PATH)")
+
 	//// Unique Flags
 
 	//// Alerting
@@ -70,6 +82,7 @@ const FlagsUsageString string = `
 	[-h|--help] [--interval[=5m]] [--pulse]
 	[--page-registry[=config/page-registry.json]] [--page-name-map[=config/path-page-names.json]]
 	[--page-key[=]] [--access-profile[=]] [--archive-root[=archive]] [--git-integration-enabled[=false]]
+	[--github-integration-enabled[=false]] [--github-remote-url[=]] [--github-username[=]] [--github-ssh-key-path[=]]
 	[--cache-path[=]] [--clear-cache[=false]]
 	[--url[=]] [--asset-prefix-override[=]] [--build-id-override[=]] [--fetch-mode[=pages]]
 	[--sendgrid-api-key[=]] [--sendgrid-from[=]] [--sendgrid-from-email[=]] [--sendgrid-mailing-list[=]]

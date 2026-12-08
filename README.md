@@ -141,6 +141,16 @@ crawler initializes the archive root as its own repository and commits only
 completed page/profile runs. It refuses to use an archive root nested inside
 another repository or to commit when the Git index already has staged changes.
 
+GitHub synchronization is also optional and requires local Git integration.
+Enable it with `--github-integration-enabled` or
+`GITHUB_INTEGRATION_ENABLED=true`, then set `GITHUB_REMOTE_URL` to an HTTPS or
+SSH URL on `github.com`. For HTTPS, provide `GITHUB_USERNAME` and the token
+through `GITHUB_TOKEN` (the token is environment-only; there is no token flag).
+For SSH, set `GITHUB_SSH_KEY_PATH` and use an SSH remote; do not set HTTPS
+credentials at the same time. A remote push failure does not undo a successful
+local archive commit. The attempt result is recorded outside the archive
+worktree under `.git/archiver-sync-status/`.
+
 ### Example: one-shot run
 
 ### Application flags and environment variables

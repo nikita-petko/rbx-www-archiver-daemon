@@ -225,6 +225,32 @@ func TestRunPageCommitsCompleteArchiveWhenGitIntegrationEnabled(t *testing.T) {
 	}
 }
 
+func TestRunPageValidatesGitHubConfigurationBeforeFetching(t *testing.T) {
+	requests := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests <- struct{}{}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html></html>"))
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	err := RunPageWithOptions(context.Background(), site, page, t.TempDir(), RunOptions{
+		GitHubIntegrationEnabled: true,
+		GitHubConfig: archive.GitHubConfig{
+			RemoteURL: "https://github.com/owner/repository.git",
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "requires local Git integration") {
+		t.Fatalf("RunPageWithOptions() error = %v; want local Git integration requirement", err)
+	}
+	select {
+	case <-requests:
+		t.Fatal("page was fetched despite invalid GitHub configuration")
+	default:
+	}
+}
+
 func TestRunPageArchivesMissingIdentityAsMisc(t *testing.T) {
 	rawHTML := []byte("<html><head><title>Legacy</title></head><body>legacy page</body></html>")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

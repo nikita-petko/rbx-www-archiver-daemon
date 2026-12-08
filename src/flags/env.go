@@ -8,6 +8,10 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("ACCESS_PROFILE", AccessProfile)
 	getEnvironmentVariableOrFlag("ARCHIVE_ROOT", ArchiveRoot)
 	getEnvironmentVariableOrFlag("GIT_INTEGRATION_ENABLED", GitIntegrationEnabled)
+	getEnvironmentVariableOrFlag("GITHUB_INTEGRATION_ENABLED", GitHubIntegrationEnabled)
+	getEnvironmentVariableOrFlag("GITHUB_REMOTE_URL", GitHubRemoteURL)
+	getEnvironmentVariableOrFlag("GITHUB_USERNAME", GitHubUsername)
+	getEnvironmentVariableOrFlag("GITHUB_SSH_KEY_PATH", GitHubSSHKeyPath)
 
 	getEnvironmentVariableOrFlag("ALERT_URL_BASE", AlertURLBase)
 	getEnvironmentVariableOrFlag("SEND_GRID_API_KEY", SendGridApiKey)
