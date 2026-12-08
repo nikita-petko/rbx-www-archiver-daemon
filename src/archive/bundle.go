@@ -36,6 +36,7 @@ type BundleMetadata struct {
 
 type SourceMapMetadata struct {
 	URL            string `json:"url"`
+	RetrievalURL   string `json:"retrieval_url,omitempty"`
 	ResponseURL    string `json:"response_url,omitempty"`
 	ContentType    string `json:"content_type,omitempty"`
 	ResponseStatus int    `json:"response_status,omitempty"`

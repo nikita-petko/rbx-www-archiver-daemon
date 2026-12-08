@@ -113,28 +113,63 @@ go run -mod=vendor main.go \
   --page-name-map ../config/path-page-names.json
 ```
 
-The checked-in configuration files intentionally contain no page targets.
-Populate `config/page-registry.json` with the exact page and asset host
-allowlists, then add expected control-page identities to
-`config/path-page-names.json`. By default, the daemon crawls every enabled
-registry entry. Set both `--page-key` and `--access-profile` (or `PAGE_KEY` and
+The checked-in configuration targets production (`www.roblox.com`) and maps
+concrete routes and profiles to their expected page identities. By default, the
+daemon crawls every enabled registry entry, including authenticated entries;
+those require an authorized account and `ROBLOX_AUTH_COOKIE`. Set both
+`--page-key` and `--access-profile` (or `PAGE_KEY` and
 `ACCESS_PROFILE`) to target one entry instead. `--max-concurrency` /
-`MAX_CONCURRENCY` sets the global page/profile run limit and defaults to `1`:
+`MAX_CONCURRENCY` sets the global page/profile run limit and defaults to `1`.
+The asset allowlist includes `www.roblox.com`, `js.rbxcdn.com`,
+`css.rbxcdn.com`, and `sourcemaps.rbxcdn.com`; add other explicitly authorized
+asset hosts to `config/page-registry.json` as needed.
+The configured source-map host mapping replaces the obsolete
+`sourcemaps.rbxcdn.com` endpoint with the approved `js.rbxcdn.com` endpoint,
+preserving path and query. Both hosts must be allowlisted; mappings apply only
+to HTTPS source-map references, not bundles or other assets. Metadata retains
+the original URL and the retrieval URL. A denied retrieval is recorded as a
+failure; the crawler does not switch endpoints to bypass the denial.
+
 Failed attempts are recorded as JSON under `failures/`; with a Git-managed
 archive, these records are kept in `.git/archiver-run-failures/`. They never
 advance the last-success state.
 Recursive bundle discovery is limited to eight nested levels; deeper
-references are recorded as skipped rather than fetched.
+references are recorded as skipped rather than fetched. For example:
 
 ```sh
 go run -mod=vendor main.go \
   --page-registry ../config/page-registry.json \
   --page-name-map ../config/path-page-names.json \
-  --page-key home \
+  --page-key landing \
   --access-profile unauthenticated \
   --archive-root ../archive \
   --pulse
 ```
+
+The following production routes are not crawl targets until concrete values
+are supplied in both configuration files:
+
+| Route | Expected identity | Profiles |
+| --- | --- | --- |
+| `/charts/{chartName}` | `GameCarousel` | both |
+| `/games/{gameId}[/{seoName}]` | `GameDetail` | both |
+| `/communities/{groupId}[/{seoName}]` | `GroupDetails` | both |
+| `/users/{userId}[/profile]` | `Profile` | both |
+| `/users/{userId}/favourites` | `Favourites` | both |
+| `/users/{userId}/friends` | `Friends` | both |
+| `/users/{userId}/inventory` | `Inventory` | both |
+| `/events/{eventId}` | `VirtualEventDetails` | both |
+| `/catalog/{assetId}[/{seoName}]` | `CatalogItem` | both |
+| `/badge/{badgeId}[/{seoName}]` | `badge` | both |
+| `/discover?keyword={keyword}` | `Games` | both |
+
+The parameterless `/charts` and authenticated own-user routes
+`/users/profile`, `/users/friends`, and `/users/inventory` are already
+configured. Unknown spotlight names redirect to `/request-error?code=404`;
+fallback responses may have an empty page identity. As with all non-200
+responses, actual HTTP 404 responses are failures, not successful snapshots.
+Staging (`www.sitetest1.robloxlabs.com`) and development
+(`www.sitetest3.robloxlabs.com`) are not configured.
 
 For an explicitly authorized authenticated profile, provide the raw Roblox
 authentication cookie through `ROBLOX_AUTH_COOKIE` using a secure secret

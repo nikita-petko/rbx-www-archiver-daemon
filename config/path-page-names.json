@@ -1,3 +1,349 @@
 {
-  "entries": []
+  "entries": [
+    {
+      "url": "/",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "Landing"
+    },
+    {
+      "url": "/login",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "Login"
+    },
+    {
+      "url": "/login",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Login"
+    },
+    {
+      "url": "/newlogin",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "Login"
+    },
+    {
+      "url": "/newlogin",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Login"
+    },
+    {
+      "url": "/CreateAccount",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "CreateAccount"
+    },
+    {
+      "url": "/CreateAccount",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "CreateAccount"
+    },
+    {
+      "url": "/charts",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "GameCarousel"
+    },
+    {
+      "url": "/charts",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "GameCarousel"
+    },
+    {
+      "url": "/catalog",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "Catalog"
+    },
+    {
+      "url": "/catalog",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Catalog"
+    },
+    {
+      "url": "/upgrades/robux",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "Robux"
+    },
+    {
+      "url": "/upgrades/robux",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Robux"
+    },
+    {
+      "url": "/gift-robux",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "GiftingProducts"
+    },
+    {
+      "url": "/gift-robux",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "GiftingProducts"
+    },
+    {
+      "url": "/shopgiftcards",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "ShopGiftCards"
+    },
+    {
+      "url": "/shopgiftcards",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "ShopGiftCards"
+    },
+    {
+      "url": "/support",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "Support"
+    },
+    {
+      "url": "/support",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Support"
+    },
+    {
+      "url": "/search/communities",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "GroupSearch"
+    },
+    {
+      "url": "/search/communities",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "GroupSearch"
+    },
+    {
+      "url": "/spotlight/horror",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_horror"
+    },
+    {
+      "url": "/spotlight/horror",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_horror"
+    },
+    {
+      "url": "/spotlight/sports",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_sports"
+    },
+    {
+      "url": "/spotlight/sports",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_sports"
+    },
+    {
+      "url": "/spotlight/roleplaying-games",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_roleplaying-games"
+    },
+    {
+      "url": "/spotlight/roleplaying-games",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_roleplaying-games"
+    },
+    {
+      "url": "/spotlight/first-person-shooters",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_first-person-shooters"
+    },
+    {
+      "url": "/spotlight/first-person-shooters",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_first-person-shooters"
+    },
+    {
+      "url": "/spotlight/shooter",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_shooter"
+    },
+    {
+      "url": "/spotlight/shooter",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_shooter"
+    },
+    {
+      "url": "/spotlight/puzzle",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_puzzle"
+    },
+    {
+      "url": "/spotlight/puzzle",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_puzzle"
+    },
+    {
+      "url": "/spotlight/adventure",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_adventure"
+    },
+    {
+      "url": "/spotlight/adventure",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_adventure"
+    },
+    {
+      "url": "/spotlight/strategy",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_strategy"
+    },
+    {
+      "url": "/spotlight/strategy",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_strategy"
+    },
+    {
+      "url": "/spotlight/survival",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_survival"
+    },
+    {
+      "url": "/spotlight/survival",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_survival"
+    },
+    {
+      "url": "/spotlight/simulation",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_simulation"
+    },
+    {
+      "url": "/spotlight/simulation",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_simulation"
+    },
+    {
+      "url": "/spotlight/social",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_social"
+    },
+    {
+      "url": "/spotlight/social",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_social"
+    },
+    {
+      "url": "/spotlight/education",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_education"
+    },
+    {
+      "url": "/spotlight/education",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_education"
+    },
+    {
+      "url": "/spotlight/obby-platformer",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_obby-platformer"
+    },
+    {
+      "url": "/spotlight/obby-platformer",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_obby-platformer"
+    },
+    {
+      "url": "/spotlight/action",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_action"
+    },
+    {
+      "url": "/spotlight/action",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_action"
+    },
+    {
+      "url": "/spotlight/party-casual",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_party-casual"
+    },
+    {
+      "url": "/spotlight/party-casual",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_party-casual"
+    },
+    {
+      "url": "/spotlight/roleplay-avatar-sim",
+      "access_profile": "unauthenticated",
+      "expected_control_page_name": "SduiLandingPage_roleplay-avatar-sim"
+    },
+    {
+      "url": "/spotlight/roleplay-avatar-sim",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SduiLandingPage_roleplay-avatar-sim"
+    },
+    {
+      "url": "/home",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Home"
+    },
+    {
+      "url": "/plus",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "RobloxSubscription"
+    },
+    {
+      "url": "/users/profile/edit",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "EditUserProfile"
+    },
+    {
+      "url": "/my/avatar",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Avatar"
+    },
+    {
+      "url": "/my/messages",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Messages"
+    },
+    {
+      "url": "/trades",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Trades"
+    },
+    {
+      "url": "/crossdevicelogin/ConfirmCode",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "CrossDeviceLoginConfirmCode"
+    },
+    {
+      "url": "/help-safety",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SafetySupportPage"
+    },
+    {
+      "url": "/safety-dashboard",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SafetyDashboard"
+    },
+    {
+      "url": "/support-center",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "SupportCenter"
+    },
+    {
+      "url": "/my/account",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Settings"
+    },
+    {
+      "url": "/transactions",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Transactions"
+    },
+    {
+      "url": "/communities/configure",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "GroupConfigure"
+    },
+    {
+      "url": "/users/profile",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Profile"
+    },
+    {
+      "url": "/users/friends",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Friends"
+    },
+    {
+      "url": "/users/inventory",
+      "access_profile": "authenticated",
+      "expected_control_page_name": "Inventory"
+    }
+  ]
 }

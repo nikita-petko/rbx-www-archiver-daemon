@@ -7,6 +7,97 @@ import (
 	"testing"
 )
 
+func TestProductionConfiguration(t *testing.T) {
+	site, err := Load("../../config/page-registry.json", "../../config/path-page-names.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type target struct {
+		key, route, name string
+		profiles         []string
+	}
+	both := []string{Unauthenticated, Authenticated}
+	auth := []string{Authenticated}
+	targets := []target{
+		{"landing", "/", "Landing", []string{Unauthenticated}},
+		{"login", "/login", "Login", both},
+		{"newlogin", "/newlogin", "Login", both},
+		{"create-account", "/CreateAccount", "CreateAccount", both},
+		{"charts", "/charts", "GameCarousel", both},
+		{"catalog", "/catalog", "Catalog", both},
+		{"robux", "/upgrades/robux", "Robux", both},
+		{"gift-robux", "/gift-robux", "GiftingProducts", both},
+		{"shop-gift-cards", "/shopgiftcards", "ShopGiftCards", both},
+		{"support", "/support", "Support", both},
+		{"community-search", "/search/communities", "GroupSearch", both},
+		{"home", "/home", "Home", auth},
+		{"plus", "/plus", "RobloxSubscription", auth},
+		{"edit-user-profile", "/users/profile/edit", "EditUserProfile", auth},
+		{"avatar", "/my/avatar", "Avatar", auth},
+		{"messages", "/my/messages", "Messages", auth},
+		{"trades", "/trades", "Trades", auth},
+		{"cross-device-login-confirm-code", "/crossdevicelogin/ConfirmCode", "CrossDeviceLoginConfirmCode", auth},
+		{"help-safety", "/help-safety", "SafetySupportPage", auth},
+		{"safety-dashboard", "/safety-dashboard", "SafetyDashboard", auth},
+		{"support-center", "/support-center", "SupportCenter", auth},
+		{"settings", "/my/account", "Settings", auth},
+		{"transactions", "/transactions", "Transactions", auth},
+		{"group-configure", "/communities/configure", "GroupConfigure", auth},
+		{"own-profile", "/users/profile", "Profile", auth},
+		{"own-friends", "/users/friends", "Friends", auth},
+		{"own-inventory", "/users/inventory", "Inventory", auth},
+	}
+	for _, name := range []string{
+		"horror", "sports", "roleplaying-games", "first-person-shooters",
+		"shooter", "puzzle", "adventure", "strategy", "survival", "simulation",
+		"social", "education", "obby-platformer", "action", "party-casual", "roleplay-avatar-sim",
+	} {
+		targets = append(targets, target{"spotlight-" + name, "/spotlight/" + name, "SduiLandingPage_" + name, both})
+	}
+
+	wantCount := 0
+	for _, target := range targets {
+		for _, profile := range target.profiles {
+			wantCount++
+			page, err := site.FindPage(target.key, profile)
+			if err != nil {
+				t.Errorf("FindPage(%q, %q): %v", target.key, profile, err)
+				continue
+			}
+			resolved, err := site.PageURL(page)
+			if err != nil || resolved != "https://www.roblox.com"+target.route {
+				t.Errorf("PageURL(%q, %q) = %q, %v; want production route %q", target.key, profile, resolved, err, target.route)
+			}
+			if name, ok := site.ExpectedControlPageName(page); !ok || name != target.name {
+				t.Errorf("ExpectedControlPageName(%q, %q) = %q, %t; want %q", target.key, profile, name, ok, target.name)
+			}
+		}
+	}
+	if len(site.Pages()) != wantCount || len(site.EnabledPages()) != wantCount {
+		t.Fatalf("configured/enabled pages = %d/%d; want %d", len(site.Pages()), len(site.EnabledPages()), wantCount)
+	}
+	if _, err := site.FindPage("landing", Authenticated); err == nil {
+		t.Error("landing should not be configured for authenticated requests")
+	}
+	if site.AllowsPageURL("https://www.sitetest1.robloxlabs.com/") ||
+		site.AllowsAssetURL("https://www.sitetest3.robloxlabs.com/app.js") {
+		t.Error("staging and development hosts should not be allowlisted in production")
+	}
+	for _, host := range []string{"www.roblox.com", "js.rbxcdn.com", "css.rbxcdn.com", "sourcemaps.rbxcdn.com"} {
+		if !site.AllowsAssetURL("https://" + host + "/asset") {
+			t.Errorf("asset host %q should be allowed", host)
+		}
+	}
+	if site.AllowsAssetURL("https://other.rbxcdn.com/asset") {
+		t.Error("unlisted CDN hosts must remain disallowed")
+	}
+	mapped, err := site.SourceMapRetrievalURL("https://sourcemaps.rbxcdn.com/app.js.map?version=1")
+	if err != nil || mapped != "https://js.rbxcdn.com/app.js.map?version=1" {
+		t.Errorf("production source-map retrieval URL = %q, %v", mapped, err)
+	}
+}
+
 func TestNewResolvesRoutesAndValidatesExactHosts(t *testing.T) {
 	definition := Definition{
 		PageBaseURL:         "https://www.roblox.com",
@@ -58,6 +149,50 @@ func TestNewResolvesRoutesAndValidatesExactHosts(t *testing.T) {
 		if got := got.AllowsAssetURL(test.url); got != test.want {
 			t.Errorf("AllowsAssetURL(%q) = %t; want %t", test.url, got, test.want)
 		}
+	}
+}
+
+func TestSourceMapHostMappings(t *testing.T) {
+	definition := Definition{
+		AllowedAssetDomains: []string{"sourcemaps.rbxcdn.com", "js.rbxcdn.com"},
+		SourceMapHostMappings: []SourceMapHostMapping{
+			{From: "sourcemaps.rbxcdn.com", To: "js.rbxcdn.com"},
+		},
+	}
+	site, err := New(definition, PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		input, want string
+		wantErr     bool
+	}{
+		{"https://sourcemaps.rbxcdn.com/a%2Fb.map?version=a%2Fb", "https://js.rbxcdn.com/a%2Fb.map?version=a%2Fb", false},
+		{"https://js.rbxcdn.com/a.map", "https://js.rbxcdn.com/a.map", false},
+		{"http://sourcemaps.rbxcdn.com/a.map", "", true},
+		{"https://sourcemaps.rbxcdn.com:443/a.map", "", true},
+		{"https://other.rbxcdn.com/a.map", "", true},
+	} {
+		got, err := site.SourceMapRetrievalURL(test.input)
+		if (err != nil) != test.wantErr || got != test.want {
+			t.Errorf("SourceMapRetrievalURL(%q) = %q, %v; want %q, error=%t", test.input, got, err, test.want, test.wantErr)
+		}
+	}
+
+	for _, mapping := range []SourceMapHostMapping{
+		{From: "other.rbxcdn.com", To: "js.rbxcdn.com"},
+		{From: "sourcemaps.rbxcdn.com", To: "other.rbxcdn.com"},
+		{From: "sourcemaps.rbxcdn.com", To: "sourcemaps.rbxcdn.com"},
+	} {
+		invalid := definition
+		invalid.SourceMapHostMappings = []SourceMapHostMapping{mapping}
+		if _, err := New(invalid, PageNameMap{}); err == nil {
+			t.Errorf("New() accepted invalid source-map mapping %#v", mapping)
+		}
+	}
+	definition.SourceMapHostMappings = append(definition.SourceMapHostMappings, definition.SourceMapHostMappings[0])
+	if _, err := New(definition, PageNameMap{}); err == nil {
+		t.Error("New() accepted duplicate source-map mappings")
 	}
 }
 

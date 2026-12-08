@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +21,12 @@ import (
 	crawlerhttp "github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/http"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/registry"
 )
+
+type testRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
 
 func testRegistry(t *testing.T, pageURL, profile, expectedName string, archiveMiscAssets bool) (*registry.Registry, registry.Page) {
 	t.Helper()
@@ -254,6 +261,11 @@ func TestRunPageValidatesGitHubConfigurationBeforeFetching(t *testing.T) {
 
 func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 	const pageCount = 4
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+
 	var active atomic.Int32
 	var peak atomic.Int32
 	entered := make(chan struct{}, pageCount)
@@ -305,7 +317,9 @@ func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 	done := make(chan error, 1)
 	archiveRoot := t.TempDir()
 	go func() {
-		done <- RunPagesWithOptions(context.Background(), site, site.EnabledPages(), archiveRoot, RunOptions{}, 2)
+		done <- RunPagesWithOptions(context.Background(), site, site.EnabledPages(), archiveRoot, RunOptions{
+			GitIntegrationEnabled: true,
+		}, 2)
 	}()
 	for range 2 {
 		select {
@@ -334,6 +348,12 @@ func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 	}
 	if got := peak.Load(); got != 2 {
 		t.Fatalf("peak concurrent page requests = %d; want 2", got)
+	}
+	if status := strings.TrimSpace(string(gitTestOutput(t, archiveRoot, "status", "--porcelain"))); status != "" {
+		t.Fatalf("Git worktree after concurrent commits = %q; want clean", status)
+	}
+	if commits := strings.TrimSpace(string(gitTestOutput(t, archiveRoot, "rev-list", "--count", "HEAD"))); commits != fmt.Sprint(pageCount) {
+		t.Fatalf("concurrent page commit count = %q; want %d", commits, pageCount)
 	}
 }
 
@@ -580,6 +600,86 @@ func TestRunPageRecursivelyArchivesBundlesSourceMapsAndRecoveredSources(t *testi
 	}
 	if sharedVersions != 2 {
 		t.Fatalf("shared source versions = %d; want conflicting contents retained", sharedVersions)
+	}
+}
+
+func TestRunPageUsesApprovedSourceMapHostMapping(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusForbidden} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			t.Setenv("ROBLOX_AUTH_COOKIE", "test-cookie")
+			const originalURL = "https://sourcemaps.rbxcdn.com/maps/a%2Fb.js.map?version=a%2Fb"
+			const retrievalURL = "https://js.rbxcdn.com/maps/a%2Fb.js.map?version=a%2Fb"
+			page := registry.Page{Key: "test-page", URL: "https://www.roblox.com/", AccessProfile: registry.Authenticated}
+			site, err := registry.New(registry.Definition{
+				AllowedPageDomains:  []string{"www.roblox.com"},
+				AllowedAssetDomains: []string{"www.roblox.com", "js.rbxcdn.com", "sourcemaps.rbxcdn.com"},
+				SourceMapHostMappings: []registry.SourceMapHostMapping{
+					{From: "sourcemaps.rbxcdn.com", To: "js.rbxcdn.com"},
+				},
+				Pages: []registry.Page{page},
+			}, registry.PageNameMap{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var mapRequests int
+			transport := crawlerhttp.Client().HTTPClient.Transport
+			crawlerhttp.Client().HTTPClient.Transport = testRoundTripper(func(request *http.Request) (*http.Response, error) {
+				var body, contentType string
+				responseStatus := http.StatusOK
+				switch request.URL.String() {
+				case "https://www.roblox.com/":
+					body = `<html><head><page-meta data-internal-page-name="Home"></page-meta><script src="https://js.rbxcdn.com/app.js"></script></head></html>`
+					contentType = "text/html"
+				case "https://js.rbxcdn.com/app.js":
+					body = "//# sourceMappingURL=" + originalURL + "\n//# sourceMappingURL=" + retrievalURL + "\n"
+					contentType = "application/javascript"
+				case retrievalURL:
+					mapRequests++
+					responseStatus = status
+					body = `{"version":3,"sources":["src/main.ts"],"sourcesContent":["content"],"mappings":""}`
+					contentType = "application/json"
+				default:
+					t.Errorf("unexpected request %q", request.URL.String())
+					responseStatus = http.StatusNotFound
+				}
+				if request.URL.Host == "js.rbxcdn.com" && request.Header.Get("Cookie") != "" {
+					t.Error("authentication cookie was sent to the CDN")
+				}
+				return &http.Response{
+					StatusCode: responseStatus,
+					Header:     http.Header{"Content-Type": []string{contentType}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    request,
+				}, nil
+			})
+			t.Cleanup(func() { crawlerhttp.Client().HTTPClient.Transport = transport })
+
+			archiveRoot := t.TempDir()
+			runErr := RunPage(context.Background(), site, page, archiveRoot)
+			if (runErr != nil) != (status != http.StatusOK) {
+				t.Fatalf("RunPage() error = %v; status = %d", runErr, status)
+			}
+			if mapRequests != 1 {
+				t.Fatalf("mapped and direct references made %d source-map requests; want one", mapRequests)
+			}
+			_, metadata := readSnapshotMetadata(t, archiveRoot)
+			if len(metadata.Bundles) != 1 || len(metadata.Bundles[0].SourceMaps) != 2 {
+				t.Fatalf("source-map metadata = %#v", metadata.Bundles)
+			}
+			mapped := metadata.Bundles[0].SourceMaps[0]
+			direct := metadata.Bundles[0].SourceMaps[1]
+			if mapped.URL != originalURL || mapped.RetrievalURL != retrievalURL || direct.URL != retrievalURL || direct.RetrievalURL != "" {
+				t.Fatalf("source-map URLs = %#v, %#v", mapped, direct)
+			}
+			if status == http.StatusOK {
+				if mapped.FetchStatus != "archived" || mapped.ArchivePath == "" || metadata.SourceTreeStatus != "complete" {
+					t.Fatalf("mapped source-map capture = %#v; source tree = %q", mapped, metadata.SourceTreeStatus)
+				}
+			} else if mapped.FetchStatus != "failed" || mapped.ResponseStatus != status || metadata.SourceTreeStatus != "partial" {
+				t.Fatalf("denied source-map capture = %#v; source tree = %q", mapped, metadata.SourceTreeStatus)
+			}
+		})
 	}
 }
 

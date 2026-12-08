@@ -19,10 +19,16 @@ const (
 var pageKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
 type Definition struct {
-	PageBaseURL         string   `json:"page_base_url,omitempty"`
-	AllowedPageDomains  []string `json:"allowed_page_domains"`
-	AllowedAssetDomains []string `json:"allowed_asset_domains"`
-	Pages               []Page   `json:"pages"`
+	PageBaseURL           string                 `json:"page_base_url,omitempty"`
+	AllowedPageDomains    []string               `json:"allowed_page_domains"`
+	AllowedAssetDomains   []string               `json:"allowed_asset_domains"`
+	SourceMapHostMappings []SourceMapHostMapping `json:"source_map_host_mappings,omitempty"`
+	Pages                 []Page                 `json:"pages"`
+}
+
+type SourceMapHostMapping struct {
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 type Page struct {
@@ -55,6 +61,7 @@ type Registry struct {
 	pages               []Page
 	allowedPageDomains  map[string]struct{}
 	allowedAssetDomains map[string]struct{}
+	sourceMapHosts      map[string]string
 	expectedPageNames   map[string]string
 }
 
@@ -77,6 +84,7 @@ func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 		pages:               append([]Page(nil), definition.Pages...),
 		allowedPageDomains:  make(map[string]struct{}, len(definition.AllowedPageDomains)),
 		allowedAssetDomains: make(map[string]struct{}, len(definition.AllowedAssetDomains)),
+		sourceMapHosts:      make(map[string]string, len(definition.SourceMapHostMappings)),
 		expectedPageNames:   make(map[string]string, len(pageNames.Entries)),
 	}
 
@@ -86,6 +94,29 @@ func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 	}
 	if registry.allowedAssetDomains, err = parseDomains(definition.AllowedAssetDomains); err != nil {
 		return nil, fmt.Errorf("invalid asset-domain allowlist: %w", err)
+	}
+	for _, mapping := range definition.SourceMapHostMappings {
+		from, err := normalizeDomain(mapping.From)
+		if err != nil {
+			return nil, fmt.Errorf("invalid source-map mapping source: %w", err)
+		}
+		to, err := normalizeDomain(mapping.To)
+		if err != nil {
+			return nil, fmt.Errorf("invalid source-map mapping destination: %w", err)
+		}
+		if _, ok := registry.allowedAssetDomains[from]; !ok {
+			return nil, fmt.Errorf("source-map mapping source %q is not in the asset-domain allowlist", from)
+		}
+		if _, ok := registry.allowedAssetDomains[to]; !ok {
+			return nil, fmt.Errorf("source-map mapping destination %q is not in the asset-domain allowlist", to)
+		}
+		if from == to {
+			return nil, fmt.Errorf("source-map mapping source and destination must differ")
+		}
+		if _, ok := registry.sourceMapHosts[from]; ok {
+			return nil, fmt.Errorf("duplicate source-map mapping for %q", from)
+		}
+		registry.sourceMapHosts[from] = to
 	}
 	if definition.PageBaseURL != "" {
 		registry.pageBaseURL, err = parseBaseURL(definition.PageBaseURL, registry.allowedPageDomains)
@@ -217,6 +248,27 @@ func (r *Registry) AllowsPageURL(rawURL string) bool {
 
 func (r *Registry) AllowsAssetURL(rawURL string) bool {
 	return allowedURLHost(rawURL, r.allowedAssetDomains)
+}
+
+func (r *Registry) SourceMapRetrievalURL(rawURL string) (string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !r.AllowsAssetURL(rawURL) {
+		return "", fmt.Errorf("source-map URL is invalid or outside the asset-domain allowlist")
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	destination, mapped := r.sourceMapHosts[host]
+	if !mapped {
+		return rawURL, nil
+	}
+	if parsed.Scheme != "https" || strings.Contains(parsed.Host, ":") {
+		return "", fmt.Errorf("mapped source-map URLs must use HTTPS without an explicit port")
+	}
+	parsed.Host = destination
+	retrievalURL := parsed.String()
+	if !r.AllowsAssetURL(retrievalURL) {
+		return "", fmt.Errorf("source-map retrieval host is outside the asset-domain allowlist")
+	}
+	return retrievalURL, nil
 }
 
 func decodeFile(path string, target any) error {

@@ -748,23 +748,32 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				})
 				continue
 			}
+			retrievalURL, retrievalErr := site.SourceMapRetrievalURL(resolvedMapURL)
+			if retrievalErr != nil {
+				bundleMapsComplete = false
+				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
+					URL: resolvedMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
+					Error: retrievalErr.Error(),
+				})
+				continue
+			}
 
-			result, cached := sourceMapCache[resolvedMapURL]
+			result, cached := sourceMapCache[retrievalURL]
 			if !cached {
 				if sourceMapRequests >= maxAssetsPerRun {
 					result.metadata = archive.SourceMapMetadata{
-						URL: resolvedMapURL, FetchStatus: "skipped", ParseStatus: "not_attempted",
+						FetchStatus: "skipped", ParseStatus: "not_attempted",
 						Error: "per-run source-map request limit reached",
 					}
 					truncated = true
 				} else {
 					sourceMapRequests++
-					resource := fetchAsset(ctx, site, page, pageURL, pageHeaders, resolvedMapURL, budget, nil)
+					resource := fetchAsset(ctx, site, page, pageURL, pageHeaders, retrievalURL, budget, nil)
 					if resource.Status == "skipped" {
 						truncated = true
 					}
 					result.metadata = archive.SourceMapMetadata{
-						URL: resolvedMapURL, ResponseURL: resource.ResponseURL, ContentType: resource.ContentType,
+						ResponseURL: resource.ResponseURL, ContentType: resource.ContentType,
 						ResponseStatus: resource.ResponseCode, ETag: resource.ETag, LastModified: resource.LastModified,
 						FetchStatus: resource.Status, ParseStatus: "not_attempted", Error: resource.Error,
 					}
@@ -784,10 +793,14 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 						}
 					}
 				}
-				sourceMapCache[resolvedMapURL] = result
+				sourceMapCache[retrievalURL] = result
 			}
 
 			copyMetadata := result.metadata
+			copyMetadata.URL = resolvedMapURL
+			if retrievalURL != resolvedMapURL {
+				copyMetadata.RetrievalURL = retrievalURL
+			}
 			copyMetadata.Content = append([]byte(nil), result.metadata.Content...)
 			bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, copyMetadata)
 			if result.metadata.FetchStatus != "archived" || result.metadata.ParseStatus != "parsed" {
