@@ -163,6 +163,13 @@ Historical layout keeps each crawl in a dated directory. Git layout uses stable
 paths and removes obsolete files, so commits show modifications and deletions.
 Git integration is independent of the layout; using Git layout without it
 emits a warning because later crawls can permanently overwrite files.
+With Git integration enabled, a complete crawl with unchanged raw page, bundle,
+source-map and captured asset content and an unchanged combined source tree
+does not create a commit or redundant snapshot, even in historical mode.
+Crawler metadata and list ordering alone do not count as updates. The previous
+successful state and validators remain in place; GitHub sync is still retried
+when enabled. Changes to raw file bytes, source layout, or archive layout are
+preserved as updates.
 
 Pages use `pages/<observed-name>/<profile>/<registry-key>/`; unidentified
 pages use `misc-pages/<snake-case-key>/<profile>/<registry-key>/`. The registry

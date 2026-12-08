@@ -677,6 +677,281 @@ func TestRunPageCurrentViewTracksUpdatesAndRollsBackFailures(t *testing.T) {
 	}
 }
 
+func TestGitSkipsUnchangedRunsAndCommitsRealChanges(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+	for _, mode := range []archive.LayoutMode{archive.LayoutHistorical, archive.LayoutGit} {
+		t.Run(string(mode), func(t *testing.T) {
+			var phase atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				current := phase.Load()
+				switch r.URL.Path {
+				case "/":
+					w.Header().Set("Content-Type", "text/html")
+					body := "original"
+					if current >= 4 {
+						body = "updated"
+					}
+					_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="Home"><script src="/app.js"></script></head><body>%s</body></html>`, body)
+				case "/app.js":
+					etag, content := `"one"`, "//# sourceMappingURL=app.js.map"
+					if current >= 3 {
+						etag, content = `"two"`, "window.updated = true;\n//# sourceMappingURL=app.js.map"
+					}
+					w.Header().Set("ETag", etag)
+					if r.Header.Get("If-None-Match") == etag {
+						w.WriteHeader(http.StatusNotModified)
+						return
+					}
+					_, _ = w.Write([]byte(content))
+				case "/app.js.map":
+					if current >= 2 {
+						_, _ = w.Write([]byte(`{"version":3,"sources":["b.ts","a.ts"],"sourcesContent":["b","a"]}`))
+					} else {
+						_, _ = w.Write([]byte(`{"version":3,"sources":["a.ts","b.ts"],"sourcesContent":["a","b"]}`))
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+			root := t.TempDir()
+			options := RunOptions{GitIntegrationEnabled: true, LayoutMode: mode}
+			run := func() {
+				t.Helper()
+				if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+					t.Fatal(err)
+				}
+				if status := strings.TrimSpace(string(gitTestOutput(t, root, "status", "--porcelain", "--untracked-files=all"))); status != "" {
+					t.Fatalf("archive worktree is dirty: %s", status)
+				}
+			}
+			head := func() string {
+				return strings.TrimSpace(string(gitTestOutput(t, root, "rev-parse", "HEAD")))
+			}
+			run()
+			firstState, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+			if err != nil || firstState == nil {
+				t.Fatalf("read first state: %#v, %v", firstState, err)
+			}
+			contributionPath := filepath.Join(root, "state", "source-contributions", "test-page", "unauthenticated.json")
+			data, err := os.ReadFile(contributionPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var contribution map[string]json.RawMessage
+			if err := json.Unmarshal(data, &contribution); err != nil {
+				t.Fatal(err)
+			}
+			var sourceEntries []archive.RecoveredSource
+			if err := json.Unmarshal(contribution["sources"], &sourceEntries); err != nil || len(sourceEntries) != 2 {
+				t.Fatalf("source contribution = %#v, %v", sourceEntries, err)
+			}
+			sourceEntries[0], sourceEntries[1] = sourceEntries[1], sourceEntries[0]
+			contribution["sources"], err = json.Marshal(sourceEntries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err = json.Marshal(contribution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(contributionPath, data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			tree := "current"
+			if mode == archive.LayoutHistorical {
+				tree = firstState.LastSuccessfulCrawlID
+			}
+			indexPath := filepath.Join(root, "sources", tree, "metadata.json")
+			data, err = os.ReadFile(indexPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var index []archive.RecoveredSourceMetadata
+			if err := json.Unmarshal(data, &index); err != nil || len(index) != 2 {
+				t.Fatalf("source index = %#v, %v", index, err)
+			}
+			index[0], index[1] = index[1], index[0]
+			data, err = json.Marshal(index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(indexPath, data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			gitTestOutput(t, root, "add", contributionPath, indexPath)
+			gitTestOutput(t, root, "commit", "--quiet", "-m", "Reorder metadata")
+			firstHead := head()
+			phase.Store(1)
+			run()
+			unchangedState, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+			if err != nil || unchangedState == nil || head() != firstHead || unchangedState.LastSuccessfulCrawlID != firstState.LastSuccessfulCrawlID {
+				t.Fatalf("unchanged run modified commit or state: %#v, %v", unchangedState, err)
+			}
+			oldSource := filepath.Join(root, "sources", tree, "files", "a.ts")
+			if err := os.Rename(oldSource, filepath.Join(filepath.Dir(oldSource), "old-a.ts")); err != nil {
+				t.Fatal(err)
+			}
+			gitTestOutput(t, root, "add", "-A", "--", filepath.Join(root, "sources", tree))
+			gitTestOutput(t, root, "commit", "--quiet", "-m", "Change recovered source path")
+			changedTreeHead := head()
+			run()
+			repairedHead := head()
+			if repairedHead == changedTreeHead {
+				t.Fatal("changed recovered source tree did not create a commit")
+			}
+			options.SourceLayout = archive.SourceLayoutSourcesOnly
+			run()
+			layoutHead := head()
+			if layoutHead == repairedHead {
+				t.Fatal("source layout change did not create a commit")
+			}
+			run()
+			if head() != layoutHead {
+				t.Fatal("unchanged sources-only run created a commit")
+			}
+			statePath := filepath.Join(root, "state", "pages", "test-page", "unauthenticated.json")
+			data, err = os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var legacyState map[string]json.RawMessage
+			if err := json.Unmarshal(data, &legacyState); err != nil {
+				t.Fatal(err)
+			}
+			delete(legacyState, "source_layout")
+			data, err = json.Marshal(legacyState)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(statePath, data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			gitTestOutput(t, root, "add", statePath)
+			gitTestOutput(t, root, "commit", "--quiet", "-m", "Use legacy source state")
+			legacyHead := head()
+			run()
+			if head() != legacyHead {
+				t.Fatal("unchanged legacy source layout created a commit")
+			}
+			for _, next := range []int32{2, 3, 4} {
+				previous := head()
+				phase.Store(next)
+				run()
+				if head() == previous {
+					t.Fatalf("raw content change at phase %d did not create a commit", next)
+				}
+				previous = head()
+				run()
+				if head() != previous {
+					t.Fatalf("unchanged run at phase %d created a commit", next)
+				}
+			}
+			stateFile, err := os.OpenFile(statePath, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stateFile.WriteString(" "); err != nil {
+				t.Fatal(err)
+			}
+			if err := stateFile.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := RunPageWithOptions(context.Background(), site, page, root, options); err == nil || !strings.Contains(err.Error(), "uncommitted") {
+				t.Fatalf("unchanged run ignored dirty state: %v", err)
+			}
+		})
+	}
+}
+
+func TestGitRetriesFailedSyncOnUnchangedRun(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><meta name="page-meta" data-internal-page-name="Home"></head></html>`))
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	root, remote := t.TempDir(), filepath.Join(t.TempDir(), "remote.git")
+	if output, err := exec.Command("git", "init", "--bare", "--quiet", remote).CombinedOutput(); err != nil {
+		t.Fatalf("initialize test remote: %v: %s", err, output)
+	}
+	gitTestOutput(t, root, "init", "--quiet")
+	remoteURL := "https://github.com/example/archive.git"
+	localURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(remote)}).String()
+	gitTestOutput(t, root, "config", "url."+localURL+".insteadOf", remoteURL)
+	hook := filepath.Join(remote, "hooks", "pre-receive")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	options := RunOptions{
+		GitIntegrationEnabled: true, GitHubIntegrationEnabled: true, LayoutMode: archive.LayoutGit,
+		GitHubConfig: archive.GitHubConfig{RemoteURL: remoteURL, Username: "test", Token: "test-token"},
+	}
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(string(gitTestOutput(t, root, "rev-parse", "HEAD")))
+	state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil || state == nil {
+		t.Fatalf("read page state: %#v, %v", state, err)
+	}
+	statusPath := filepath.Join(root, ".git", "archiver-sync-status", page.Key, page.AccessProfile, state.LastSuccessfulCrawlID+".json")
+	readStatus := func(path string) archive.GitHubSyncStatus {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var status archive.GitHubSyncStatus
+		if err := json.Unmarshal(data, &status); err != nil {
+			t.Fatal(err)
+		}
+		return status
+	}
+	if status := readStatus(statusPath); status.Status != "failed" {
+		t.Fatalf("initial sync status = %#v", status)
+	}
+	if err := os.Remove(hook); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+		t.Fatal(err)
+	}
+	if nextHead := strings.TrimSpace(string(gitTestOutput(t, root, "rev-parse", "HEAD"))); nextHead != head {
+		t.Fatal("sync retry created a redundant commit")
+	}
+	statusFiles, err := filepath.Glob(filepath.Join(filepath.Dir(statusPath), "*.json"))
+	if err != nil || len(statusFiles) != 2 {
+		t.Fatalf("sync attempt records = %v, %v", statusFiles, err)
+	}
+	var retried bool
+	for _, file := range statusFiles {
+		status := readStatus(file)
+		if status.Status == "succeeded" && status.CommitSHA == head && status.CrawlID != state.LastSuccessfulCrawlID {
+			retried = true
+		}
+	}
+	if !retried || readStatus(statusPath).Status != "failed" {
+		t.Fatal("sync retry did not retain both failed and successful attempt records")
+	}
+	branch := strings.TrimSpace(string(gitTestOutput(t, root, "branch", "--show-current")))
+	output, err := exec.Command("git", "--git-dir", remote, "rev-parse", "refs/heads/"+branch).CombinedOutput()
+	if err != nil {
+		t.Fatalf("read remote head: %v: %s", err, output)
+	}
+	if remoteHead := strings.TrimSpace(string(output)); remoteHead != head {
+		t.Fatalf("remote head = %s; want %s", remoteHead, head)
+	}
+}
+
 func TestRunPageCurrentViewWithoutGit(t *testing.T) {
 	var version atomic.Int32
 	version.Store(1)
@@ -825,7 +1100,7 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 				t.Fatal(err)
 			}
 			root := t.TempDir()
-			options := RunOptions{LayoutMode: mode, SourceLayout: test.sourceMode, GitIntegrationEnabled: mode == archive.LayoutGit}
+			options := RunOptions{LayoutMode: mode, SourceLayout: test.sourceMode, GitIntegrationEnabled: true}
 			if mode == archive.LayoutGit && test.sourceMode == archive.SourceLayoutSourcesOnly {
 				options.SourceLayout = archive.SourceLayoutDefault
 			}
@@ -911,6 +1186,28 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 				if !foundPrevious {
 					t.Fatal("previous combined source tree was not preserved")
 				}
+			}
+			for _, key := range []string{"a", "b"} {
+				statePath := filepath.Join(root, "state", "pages", key, registry.Unauthenticated+".json")
+				file, err := os.OpenFile(statePath, os.O_APPEND|os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := file.WriteString(" "); err != nil {
+					t.Fatal(err)
+				}
+				if err := file.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gitTestOutput(t, root, "add", "state/pages")
+			gitTestOutput(t, root, "commit", "--quiet", "-m", "Reformat multiple page states")
+			beforeUnchanged := string(gitTestOutput(t, root, "rev-parse", "HEAD"))
+			if err := RunPageWithOptions(context.Background(), site, pages[1], root, options); err != nil {
+				t.Fatal(err)
+			}
+			if after := string(gitTestOutput(t, root, "rev-parse", "HEAD")); after != beforeUnchanged {
+				t.Fatal("unchanged page created a commit after another page updated the combined tree")
 			}
 			if mode == archive.LayoutGit && test.sourceMode == archive.SourceLayoutSourcesOnly {
 				options.SourceLayout = archive.SourceLayoutDefault
@@ -1745,6 +2042,112 @@ func TestRunPageUsesBundleValidatorAndArchives304BodyFromPriorObservation(t *tes
 	}
 	if secondState.BundleValidators[0].ArchivePath != bundleMetadata.ArchivePath {
 		t.Fatalf("page state validator points at %q; want latest observation %q", secondState.BundleValidators[0].ArchivePath, bundleMetadata.ArchivePath)
+	}
+}
+
+func TestRunPageValidatesWeakAndStrongBundleETags(t *testing.T) {
+	tests := []struct {
+		name        string
+		stored      string
+		response    string
+		wantSuccess bool
+		corruptBody bool
+	}{
+		{"weak to strong", `W/"bundle-v1"`, `"bundle-v1"`, true, false},
+		{"strong to weak", `"bundle-v1"`, `W/"bundle-v1"`, true, false},
+		{"weak to weak", `W/"bundle-v1"`, `W/"bundle-v1"`, true, false},
+		{"no response etag", `W/"bundle-v1"`, "", true, false},
+		{"different opaque tags", `W/"bundle-v1"`, `"bundle-v2"`, false, false},
+		{"malformed response etag", `W/"bundle-v1"`, `W/W/"bundle-v1"`, false, false},
+		{"corrupt archived body", `W/"bundle-v1"`, `"bundle-v1"`, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requestCount atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/" {
+					w.Header().Set("Content-Type", "text/html")
+					_, _ = w.Write([]byte(`<html><head><script src="/app.js"></script></head></html>`))
+					return
+				}
+				if requestCount.Add(1) == 1 {
+					w.Header().Set("Content-Type", "application/javascript")
+					w.Header().Set("ETag", tt.stored)
+					_, _ = w.Write([]byte("window.bundle = 'stable';"))
+					return
+				}
+				if got := r.Header.Get("If-None-Match"); got != tt.stored {
+					t.Errorf("If-None-Match = %q; want %q", got, tt.stored)
+				}
+				if tt.response != "" {
+					w.Header().Set("ETag", tt.response)
+				}
+				w.WriteHeader(http.StatusNotModified)
+			}))
+			defer server.Close()
+
+			site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+			root := t.TempDir()
+			if err := RunPage(context.Background(), site, page, root); err != nil {
+				t.Fatal(err)
+			}
+			first, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+			if err != nil || first == nil || len(first.BundleValidators) != 1 {
+				t.Fatalf("first page state = %#v, %v", first, err)
+			}
+			if tt.corruptBody {
+				path := filepath.Join(root, filepath.FromSlash(first.BundleValidators[0].ArchivePath))
+				if err := os.WriteFile(path, []byte("corrupt"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runErr := RunPage(context.Background(), site, page, root)
+			if (runErr == nil) != tt.wantSuccess {
+				t.Fatalf("second run error = %v; want success %t", runErr, tt.wantSuccess)
+			}
+			second, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+			if err != nil || second == nil {
+				t.Fatalf("second page state = %#v, %v", second, err)
+			}
+			if !tt.wantSuccess {
+				if second.LastSuccessfulCrawlID != first.LastSuccessfulCrawlID {
+					t.Fatal("invalid 304 advanced the last-success state")
+				}
+				return
+			}
+			metadata := readSnapshotMetadataForCrawl(t, root, second.LastSuccessfulCrawlID)
+			if metadata.BundleCaptureStatus != "complete" || len(metadata.Bundles) != 1 ||
+				metadata.Bundles[0].FetchStatus != "not_modified" ||
+				metadata.Bundles[0].SHA256 != first.BundleValidators[0].SHA256 {
+				t.Fatalf("304 bundle metadata = %#v", metadata.Bundles)
+			}
+			body, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(metadata.Bundles[0].ArchivePath)))
+			if err != nil || string(body) != "window.bundle = 'stable';" {
+				t.Fatalf("reused bundle body = %q, %v", body, err)
+			}
+		})
+	}
+}
+
+func TestWeakETagsMatch(t *testing.T) {
+	tests := []struct {
+		first, second string
+		want          bool
+	}{
+		{`""`, `W/""`, true},
+		{`"tag"`, `W/"tag"`, true},
+		{`W/"tag"`, `"tag"`, true},
+		{`W/"tag"`, `W/"tag"`, true},
+		{`"tag"`, `"Tag"`, false},
+		{`W/tag`, `tag`, false},
+		{`W/"bad tag"`, `"bad tag"`, false},
+		{`W/"a"b"`, `"a"b"`, false},
+		{`w/"tag"`, `"tag"`, false},
+	}
+	for _, tt := range tests {
+		if got := weakETagsMatch(tt.first, tt.second); got != tt.want {
+			t.Errorf("weakETagsMatch(%q, %q) = %t; want %t", tt.first, tt.second, got, tt.want)
+		}
 	}
 }
 

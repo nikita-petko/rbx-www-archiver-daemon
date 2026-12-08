@@ -118,6 +118,28 @@ func TestPageStateIncludesSourceMapDigestsInAssetChanges(t *testing.T) {
 	}
 }
 
+func TestPageChangeComparisonIgnoresAssetMetadataOrdering(t *testing.T) {
+	first := PageMetadata{
+		CrawlID: "one", RegistryKey: "home", AccessProfile: "unauthenticated", BundleCaptureStatus: "complete",
+		Bundles: []BundleMetadata{
+			{URL: "https://example.test/a.js", SHA256: "a", FetchStatus: "archived", SourceMapStatus: "complete", SourceMaps: []SourceMapMetadata{
+				{URL: "https://example.test/a.map", SHA256: "a-map", FetchStatus: "archived", ParseStatus: "parsed"},
+				{URL: "https://example.test/b.map", SHA256: "b-map", FetchStatus: "archived", ParseStatus: "parsed"},
+			}},
+			{URL: "https://example.test/b.js", SHA256: "b", FetchStatus: "archived"},
+		},
+	}
+	_, previous := ComparePage(nil, first, []byte("<html></html>"))
+	second := first
+	second.CrawlID = "two"
+	second.Bundles = []BundleMetadata{first.Bundles[1], first.Bundles[0]}
+	second.Bundles[1].SourceMaps = []SourceMapMetadata{first.Bundles[0].SourceMaps[1], first.Bundles[0].SourceMaps[0]}
+	signals, _ := ComparePage(&previous, second, []byte("<html></html>"))
+	if !isFalse(signals.AssetSetChanged) || !isFalse(signals.Changed) {
+		t.Fatalf("reordered metadata reported as a change: %#v", signals)
+	}
+}
+
 func TestPageStateTracksExcludedScriptReferences(t *testing.T) {
 	first := PageMetadata{
 		CrawlID:             "run-1",

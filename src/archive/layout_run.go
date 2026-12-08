@@ -18,14 +18,16 @@ type layoutMove struct {
 }
 
 type PreparedLayoutRun struct {
-	root      string
-	staging   string
-	mode      LayoutMode
-	moves     []layoutMove
-	checks    []string
-	published int
-	Metadata  PageMetadata
-	State     PageState
+	root          string
+	staging       string
+	mode          LayoutMode
+	moves         []layoutMove
+	checks        []string
+	published     int
+	Metadata      PageMetadata
+	State         PageState
+	sourceStaging string
+	sourceMode    SourceLayoutMode
 }
 
 func PrepareLayoutRun(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool) (_ *PreparedLayoutRun, err error) {
@@ -55,6 +57,11 @@ func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata Pag
 		return nil, fmt.Errorf("stage archive layout: %w", err)
 	}
 	prepared := &PreparedLayoutRun{root: root, staging: staging, mode: mode}
+	if sourceMode == "" {
+		sourceMode = SourceLayoutDefault
+	}
+	prepared.sourceMode = sourceMode
+	prepared.checks = append(prepared.checks, pageStatePath(root, metadata.RegistryKey, metadata.AccessProfile))
 	prefix := ""
 	if !complete && mode == LayoutGit {
 		prefix = filepath.Join("failures", "artifacts", safeSegment(metadata.CrawlID))
@@ -113,6 +120,7 @@ func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata Pag
 			return nil, err
 		}
 		prepared.add(stagedSources, sourcePath)
+		prepared.sourceStaging = stagedSources
 		metadata.SourceTreePath = filepath.ToSlash(sourcePath)
 
 		for i := range sources {
@@ -182,6 +190,7 @@ func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata Pag
 	prepared.add(stagedPage, filepath.Join(prefix, layoutPagePath(mode, metadata)))
 	prepared.Metadata = persisted
 	state.LayoutMode = mode
+	state.SourceLayout = sourceMode
 	prepared.State = state
 	if complete && mode == LayoutGit && previous != nil && previous.LayoutMode == LayoutGit {
 		if err := prepared.removeObsolete(*previous, metadata); err != nil {

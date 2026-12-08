@@ -402,6 +402,25 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		if err := archive.CheckArchivePathsClean(ctx, archiveRoot, prepared.CheckPaths()); err != nil {
 			return fmt.Errorf("check archive before update: %w", err)
 		}
+		signals := prepared.Metadata.ChangeSignals
+		if previousState != nil && previousState.LayoutMode == mode && signals.Changed != nil && !*signals.Changed {
+			changed, err := prepared.SourceTreeChanged(ctx)
+			if err != nil {
+				return fmt.Errorf("compare combined source tree: %w", err)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !changed {
+				stats.changes = &signals
+				stats.gitSkipped = true
+				glog.Infof("Page unchanged: %q (profile=%q); skipping Git commit", page.Key, page.AccessProfile)
+				if options.GitHubIntegrationEnabled {
+					syncGitHub(ctx, archiveRoot, options.GitHubConfig, page, metadata.CrawlID, stats)
+				}
+				return nil
+			}
+		}
 	}
 	if err := prepared.Publish(); err != nil {
 		return fmt.Errorf("publish page archive: %w", err)
@@ -428,29 +447,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		published = true
 		glog.V(51).Infof("Local Git commit completed page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 		if options.GitHubIntegrationEnabled {
-			glog.V(51).Infof("GitHub sync starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
-			status := archive.GitHubSyncStatus{
-				RegistryKey:   page.Key,
-				AccessProfile: page.AccessProfile,
-				CrawlID:       metadata.CrawlID,
-				RemoteURL:     options.GitHubConfig.RemoteURL,
-				Status:        "succeeded",
-				AttemptedAt:   time.Now().UTC(),
-			}
-			commitSHA, pushErr := archive.PushGitHub(ctx, archiveRoot, options.GitHubConfig)
-			stats.syncAttempted = true
-			stats.syncFailed = pushErr != nil
-			status.CommitSHA = commitSHA
-			if pushErr != nil {
-				status.Status = "failed"
-				status.Error = pushErr.Error()
-				glog.Warningf("Local archive commit %s succeeded, but GitHub sync failed for page %s (%s): %v", commitSHA, page.Key, page.AccessProfile, pushErr)
-			}
-			if err := archive.WriteGitHubSyncStatus(archiveRoot, status); err != nil {
-				stats.syncStatusFailed = true
-				glog.Warningf("Could not write GitHub sync status for page %s (%s) crawl %s: %v", page.Key, page.AccessProfile, metadata.CrawlID, err)
-			}
-			glog.V(51).Infof("GitHub sync finished page=%q profile=%s crawl=%s status=%s", page.Key, page.AccessProfile, metadata.CrawlID, status.Status)
+			syncGitHub(ctx, archiveRoot, options.GitHubConfig, page, metadata.CrawlID, stats)
 		}
 	} else if err := archive.WritePageState(archiveRoot, nextState); err != nil {
 		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
@@ -459,6 +456,28 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	}
 
 	return nil
+}
+
+func syncGitHub(ctx context.Context, archiveRoot string, config archive.GitHubConfig, page registry.Page, crawlID string, stats *pageRunStats) {
+	glog.V(51).Infof("GitHub sync starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, crawlID)
+	status := archive.GitHubSyncStatus{
+		RegistryKey: page.Key, AccessProfile: page.AccessProfile, CrawlID: crawlID,
+		RemoteURL: config.RemoteURL, Status: "succeeded", AttemptedAt: time.Now().UTC(),
+	}
+	commitSHA, pushErr := archive.PushGitHub(ctx, archiveRoot, config)
+	stats.syncAttempted = true
+	stats.syncFailed = pushErr != nil
+	status.CommitSHA = commitSHA
+	if pushErr != nil {
+		status.Status = "failed"
+		status.Error = pushErr.Error()
+		glog.Warningf("Local archive commit %s exists, but GitHub sync failed for page %s (%s): %v", commitSHA, page.Key, page.AccessProfile, pushErr)
+	}
+	if err := archive.WriteGitHubSyncStatus(archiveRoot, status); err != nil {
+		stats.syncStatusFailed = true
+		glog.Warningf("Could not write GitHub sync status for page %s (%s) crawl %s: %v", page.Key, page.AccessProfile, crawlID, err)
+	}
+	glog.V(51).Infof("GitHub sync finished page=%q profile=%s crawl=%s status=%s", page.Key, page.AccessProfile, crawlID, status.Status)
 }
 
 func lockArchiveGitRun(root string) (func(), error) {
@@ -774,7 +793,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		if resource.Status == "not_modified" {
 			content, readErr := readPreviousBundleContent(archiveRoot, validator, budget.limits.MaxAssetResponseBytes)
 			validatorMismatch := hasValidator && validator.ResponseURL != "" && resource.ResponseURL != validator.ResponseURL
-			if validator.ETag != "" && resource.ETag != "" && validator.ETag != resource.ETag {
+			if validator.ETag != "" && resource.ETag != "" && !weakETagsMatch(validator.ETag, resource.ETag) {
 				validatorMismatch = true
 			} else if validator.ETag == "" && validator.LastModified != "" &&
 				resource.LastModified != "" && validator.LastModified != resource.LastModified {
@@ -1217,6 +1236,23 @@ func fetchAssetHTTP(ctx context.Context, site *registry.Registry, page registry.
 	resource.Status = "archived"
 	resource.Content = content
 	return resource, bytesRead
+}
+
+func weakETagsMatch(first, second string) bool {
+	validOpaqueTag := func(tag string) bool {
+		if len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+			return false
+		}
+		for i := 1; i < len(tag)-1; i++ {
+			if tag[i] < 0x21 || tag[i] == 0x22 || tag[i] == 0x7f {
+				return false
+			}
+		}
+		return true
+	}
+	first = strings.TrimPrefix(first, "W/")
+	second = strings.TrimPrefix(second, "W/")
+	return first == second && validOpaqueTag(first)
 }
 
 func readPreviousBundleContent(root string, state archive.BundleValidatorState, responseLimit int64) ([]byte, error) {

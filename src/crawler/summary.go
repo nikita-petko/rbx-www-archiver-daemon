@@ -12,7 +12,7 @@ import (
 )
 
 type pageRunStats struct {
-	started, published, incomplete, gitCommit, syncAttempted, syncFailed, syncStatusFailed               bool
+	started, published, incomplete, gitCommit, gitSkipped, syncAttempted, syncFailed, syncStatusFailed   bool
 	finalizationFailed, failureRecordFailed                                                              bool
 	err                                                                                                  error
 	httpStatus                                                                                           int
@@ -83,7 +83,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 	var startedCount, succeeded, failed, canceled, auth, unauth int
 	var responses, http2xx, http3xx, http4xx, http5xx, httpOther int
 	var control, variant, observed, misc, discoveryTruncated, bundleTruncated, miscTruncated int
-	var snapshots, incomplete, commits, syncAttempts, syncFailures, syncStatusFailures, finalizationFailures, failureRecordFailures int
+	var snapshots, incomplete, commits, skipped, syncAttempts, syncFailures, syncStatusFailures, finalizationFailures, failureRecordFailures int
 	var initial, changed, unchanged, unknown int
 	var pageBytes, assetBytes, bundleBytes, mapBytes, sourceBytes, miscBytes int64
 	var requests, references, bundles, bundleAvailable, bundleNotModified, bundleExcluded, bundleFailed int
@@ -151,6 +151,9 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		if stat.gitCommit {
 			commits++
 		}
+		if stat.gitSkipped {
+			skipped++
+		}
 		if stat.syncAttempted {
 			syncAttempts++
 		}
@@ -166,7 +169,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		if stat.failureRecordFailed {
 			failureRecordFailures++
 		}
-		if stat.published && !stat.incomplete && stat.changes != nil {
+		if (stat.published || stat.gitSkipped) && !stat.incomplete && stat.changes != nil {
 			switch {
 			case !stat.changes.BaselineAvailable:
 				initial++
@@ -249,7 +252,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		"  Page budgets: %d requests | %s accounted\n"+
 		"  Content:      HTML read %s | bundles %s | maps %s | sources %s | misc %s\n"+
 		"\n"+
-		"  Git:          %d commits | %d sync attempts | %d sync failures | %d sync status write failures\n"+
+		"  Git:          %d commits | %d unchanged skipped | %d sync attempts | %d sync failures | %d sync status write failures\n"+
 		"  Errors:       %d finalization failures | %d failure record write failures",
 		result, mode, sourceMode, started.UTC().Format(time.RFC3339), time.Since(started).Round(time.Millisecond), maxConcurrency, assetConcurrency,
 		len(pages), startedCount, succeeded, failed, canceled, len(pages)-startedCount, auth, unauth,
@@ -260,7 +263,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		discoveryTruncated, bundleTruncated, miscTruncated, fetches, formatBytes(readBytes), hits, joined,
 		requests, formatBytes(assetBytes), formatBytes(pageBytes), formatBytes(bundleBytes),
 		formatBytes(mapBytes), formatBytes(sourceBytes), formatBytes(miscBytes),
-		commits, syncAttempts, syncFailures, syncStatusFailures, finalizationFailures, failureRecordFailures)
+		commits, skipped, syncAttempts, syncFailures, syncStatusFailures, finalizationFailures, failureRecordFailures)
 }
 
 func formatBytes(bytes int64) string {
