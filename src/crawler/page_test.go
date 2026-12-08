@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,6 +249,91 @@ func TestRunPageValidatesGitHubConfigurationBeforeFetching(t *testing.T) {
 	case <-requests:
 		t.Fatal("page was fetched despite invalid GitHub configuration")
 	default:
+	}
+}
+
+func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
+	const pageCount = 4
+	var active atomic.Int32
+	var peak atomic.Int32
+	entered := make(chan struct{}, pageCount)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		current := active.Add(1)
+		for {
+			observed := peak.Load()
+			if current <= observed || peak.CompareAndSwap(observed, current) {
+				break
+			}
+		}
+		entered <- struct{}{}
+		<-release
+		active.Add(-1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><page-meta data-internal-page-name="Home"></page-meta></head></html>`))
+	}))
+	defer server.Close()
+
+	pages := make([]registry.Page, pageCount)
+	pageNames := registry.PageNameMap{}
+	for index := range pages {
+		page := registry.Page{
+			Key:           fmt.Sprintf("page-%d", index),
+			URL:           fmt.Sprintf("%s/%d", server.URL, index),
+			AccessProfile: registry.Unauthenticated,
+		}
+		pages[index] = page
+		pageNames.Entries = append(pageNames.Entries, registry.PageNameEntry{
+			URL:                     page.URL,
+			AccessProfile:           page.AccessProfile,
+			ExpectedControlPageName: "Home",
+		})
+	}
+	parsedServerURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := registry.New(registry.Definition{
+		AllowedPageDomains:  []string{parsedServerURL.Hostname()},
+		AllowedAssetDomains: []string{parsedServerURL.Hostname()},
+		Pages:               pages,
+	}, pageNames)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	archiveRoot := t.TempDir()
+	go func() {
+		done <- RunPagesWithOptions(context.Background(), site, site.EnabledPages(), archiveRoot, RunOptions{}, 2)
+	}()
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			close(release)
+			t.Fatal("two page requests did not start concurrently")
+		}
+	}
+	select {
+	case <-entered:
+		close(release)
+		t.Fatal("more than two page requests started before a worker was released")
+	default:
+	}
+	close(release)
+	for range pageCount - 2 {
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("remaining page requests did not start after workers were released")
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := peak.Load(); got != 2 {
+		t.Fatalf("peak concurrent page requests = %d; want 2", got)
 	}
 }
 

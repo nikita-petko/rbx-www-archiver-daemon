@@ -39,15 +39,27 @@ func main() {
 		glog.Fatalf("Error loading page registry: %v", err)
 	}
 	glog.Infof("Loaded page registry: %d configured pages, %d enabled", len(pageRegistry.Pages()), len(pageRegistry.EnabledPages()))
-	if *flags.PageKey == "" || *flags.AccessProfile == "" {
-		glog.Fatalf("Both --page-key and --access-profile are required")
+	var pages []registry.Page
+	switch {
+	case *flags.PageKey == "" && *flags.AccessProfile == "":
+		pages = pageRegistry.EnabledPages()
+	case *flags.PageKey == "" || *flags.AccessProfile == "":
+		glog.Fatalf("--page-key and --access-profile must be provided together")
+	default:
+		page, err := pageRegistry.FindPage(*flags.PageKey, *flags.AccessProfile)
+		if err != nil {
+			glog.Fatalf("Error selecting page: %v", err)
+		}
+		pages = []registry.Page{page}
 	}
-	page, err := pageRegistry.FindPage(*flags.PageKey, *flags.AccessProfile)
-	if err != nil {
-		glog.Fatalf("Error selecting page: %v", err)
+	if len(pages) == 0 {
+		glog.Fatalf("No enabled pages are available to crawl")
+	}
+	if *flags.MaxConcurrency < 1 {
+		glog.Fatalf("--max-concurrency must be greater than zero")
 	}
 	work := func(ctx context.Context) error {
-		return crawler.RunPageWithOptions(ctx, pageRegistry, page, *flags.ArchiveRoot, crawler.RunOptions{
+		return crawler.RunPagesWithOptions(ctx, pageRegistry, pages, *flags.ArchiveRoot, crawler.RunOptions{
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
 			GitHubConfig: archive.GitHubConfig{
@@ -56,7 +68,7 @@ func main() {
 				Token:      os.Getenv("GITHUB_TOKEN"),
 				SSHKeyPath: *flags.GitHubSSHKeyPath,
 			},
-		})
+		}, *flags.MaxConcurrency)
 	}
 
 	http.Setup()

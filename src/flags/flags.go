@@ -27,6 +27,9 @@ var (
 	// AccessProfile selects the configured access profile.
 	AccessProfile = flag.String("access-profile", "", "Access profile for the selected page. (environment variable: ACCESS_PROFILE)")
 
+	// MaxConcurrency limits concurrent enabled page/profile runs.
+	MaxConcurrency = flag.Int("max-concurrency", 1, "Maximum number of concurrent page/profile runs. (environment variable: MAX_CONCURRENCY)")
+
 	// ArchiveRoot is the directory where immutable page snapshots are written.
 	ArchiveRoot = flag.String("archive-root", "archive", "Path to the archive root. (environment variable: ARCHIVE_ROOT)")
 
@@ -81,7 +84,7 @@ var (
 const FlagsUsageString string = `
 	[-h|--help] [--interval[=5m]] [--pulse]
 	[--page-registry[=config/page-registry.json]] [--page-name-map[=config/path-page-names.json]]
-	[--page-key[=]] [--access-profile[=]] [--archive-root[=archive]] [--git-integration-enabled[=false]]
+	[--page-key[=]] [--access-profile[=]] [--max-concurrency[=1]] [--archive-root[=archive]] [--git-integration-enabled[=false]]
 	[--github-integration-enabled[=false]] [--github-remote-url[=]] [--github-username[=]] [--github-ssh-key-path[=]]
 	[--cache-path[=]] [--clear-cache[=false]]
 	[--url[=]] [--asset-prefix-override[=]] [--build-id-override[=]] [--fetch-mode[=pages]]

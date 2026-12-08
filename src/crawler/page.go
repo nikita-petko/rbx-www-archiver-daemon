@@ -43,13 +43,60 @@ const (
 )
 
 var (
-	cssCommentPattern = regexp.MustCompile(`(?s)/\*.*?\*/`)
-	cssURLPattern     = regexp.MustCompile(`(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)`)
-	pageRunLocks      sync.Map
+	cssCommentPattern  = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	cssURLPattern      = regexp.MustCompile(`(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)`)
+	pageRunLocks       sync.Map
+	archiveGitRunLocks sync.Map
 )
 
 func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string) error {
 	return RunPageWithOptions(ctx, site, page, archiveRoot, RunOptions{})
+}
+
+func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []registry.Page, archiveRoot string, options RunOptions, maxConcurrency int) error {
+	if maxConcurrency < 1 {
+		return fmt.Errorf("maximum page concurrency must be greater than zero")
+	}
+	if len(pages) == 0 {
+		return fmt.Errorf("at least one enabled page is required")
+	}
+
+	type pageJob struct {
+		index int
+		page  registry.Page
+	}
+	jobs := make(chan pageJob)
+	runErrors := make([]error, len(pages))
+	workerCount := min(maxConcurrency, len(pages))
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer workers.Done()
+			for job := range jobs {
+				if err := RunPageWithOptions(ctx, site, job.page, archiveRoot, options); err != nil {
+					runErrors[job.index] = fmt.Errorf("page %q (%s): %w", job.page.Key, job.page.AccessProfile, err)
+				}
+			}
+		}()
+	}
+
+	for index, page := range pages {
+		select {
+		case jobs <- pageJob{index: index, page: page}:
+		case <-ctx.Done():
+			runErrors[index] = ctx.Err()
+			for remaining := index + 1; remaining < len(pages); remaining++ {
+				runErrors[remaining] = ctx.Err()
+			}
+			close(jobs)
+			workers.Wait()
+			return errors.Join(runErrors...)
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	return errors.Join(runErrors...)
 }
 
 func RunPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions) error {
@@ -232,6 +279,12 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return fmt.Errorf("page archived with incomplete bundle or source-map capture; last-success state not advanced")
 	}
 	if options.GitIntegrationEnabled {
+		unlock, err := lockArchiveGitRun(archiveRoot)
+		if err != nil {
+			return fmt.Errorf("lock archive Git operations: %w", err)
+		}
+		defer unlock()
+
 		paths := pageRunGitPaths(page, metadata, pageSnapshotPath)
 		message := fmt.Sprintf("Archive page %s (%s) crawl %s", page.Key, page.AccessProfile, metadata.CrawlID)
 		if err := archive.CommitPageRun(ctx, archiveRoot, message, paths, nextState); err != nil {
@@ -262,6 +315,21 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	}
 
 	return nil
+}
+
+func lockArchiveGitRun(root string) (func(), error) {
+	rootPath, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve archive root: %w", err)
+	}
+	rootPath, err = filepath.EvalSymlinks(rootPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve archive root symlinks: %w", err)
+	}
+	lock, _ := archiveGitRunLocks.LoadOrStore(rootPath, &sync.Mutex{})
+	mutex := lock.(*sync.Mutex)
+	mutex.Lock()
+	return mutex.Unlock, nil
 }
 
 func pageRunGitPaths(page registry.Page, metadata archive.PageMetadata, pageSnapshotPath string) []string {

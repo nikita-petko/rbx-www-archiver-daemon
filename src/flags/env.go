@@ -6,6 +6,7 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("PAGE_NAME_MAP_PATH", PageNameMapPath)
 	getEnvironmentVariableOrFlag("PAGE_KEY", PageKey)
 	getEnvironmentVariableOrFlag("ACCESS_PROFILE", AccessProfile)
+	getEnvironmentVariableOrFlag("MAX_CONCURRENCY", MaxConcurrency)
 	getEnvironmentVariableOrFlag("ARCHIVE_ROOT", ArchiveRoot)
 	getEnvironmentVariableOrFlag("GIT_INTEGRATION_ENABLED", GitIntegrationEnabled)
 	getEnvironmentVariableOrFlag("GITHUB_INTEGRATION_ENABLED", GitHubIntegrationEnabled)

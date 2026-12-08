@@ -116,8 +116,10 @@ go run -mod=vendor main.go \
 The checked-in configuration files intentionally contain no page targets.
 Populate `config/page-registry.json` with the exact page and asset host
 allowlists, then add expected control-page identities to
-`config/path-page-names.json`. Each run requires a registry key and access
-profile:
+`config/path-page-names.json`. By default, the daemon crawls every enabled
+registry entry. Set both `--page-key` and `--access-profile` (or `PAGE_KEY` and
+`ACCESS_PROFILE`) to target one entry instead. `--max-concurrency` /
+`MAX_CONCURRENCY` sets the global page/profile run limit and defaults to `1`:
 
 ```sh
 go run -mod=vendor main.go \
