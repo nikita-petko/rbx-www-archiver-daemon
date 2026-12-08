@@ -59,8 +59,15 @@ func readSnapshotMetadata(t *testing.T, root string) (string, archive.PageMetada
 			return err
 		}
 		if !entry.IsDir() && entry.Name() == "metadata.json" {
+			relative, relErr := filepath.Rel(root, path)
+			if relErr != nil {
+				return relErr
+			}
+			if !strings.HasPrefix(filepath.ToSlash(relative), "pages/") {
+				return nil
+			}
 			metadataPath = path
-			return filepath.SkipDir
+			return nil
 		}
 		return nil
 	})
@@ -90,6 +97,13 @@ func readSnapshotMetadataForCrawl(t *testing.T, root, crawlID string) archive.Pa
 			return err
 		}
 		if entry.IsDir() || entry.Name() != "metadata.json" {
+			return nil
+		}
+		relative, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		if !strings.HasPrefix(filepath.ToSlash(relative), "pages/") {
 			return nil
 		}
 		data, err := os.ReadFile(path)
@@ -264,6 +278,139 @@ func TestRunPageFetchesAndArchivesOnlyAllowlistedBundles(t *testing.T) {
 	}
 	if metadata.Bundles[1].FetchStatus != "rejected" {
 		t.Fatalf("offsite bundle result = %#v; want rejected", metadata.Bundles[1])
+	}
+}
+
+func TestRunPageRecursivelyArchivesBundlesSourceMapsAndRecoveredSources(t *testing.T) {
+	requests := make(map[string]int)
+	var requestMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestMu.Lock()
+		requests[r.URL.Path]++
+		requestMu.Unlock()
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/entry.js"></script></head></html>`))
+		case "/entry.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte("import('./chunk.js');\n//# sourceMappingURL=entry.js.map\n"))
+		case "/chunk.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte("import('/entry.js');\n//# sourceMappingURL=chunk.js.map\n"))
+		case "/entry.js.map":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":3,"sources":["src/shared.ts"],"sourcesContent":["entry source"],"mappings":""}`))
+		case "/chunk.js.map":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":3,"sources":["src/shared.ts","src/chunk.ts"],"sourcesContent":["chunk source","chunk-only source"],"mappings":""}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if metadata.BundleCaptureStatus != "complete" || len(metadata.Bundles) != 2 {
+		t.Fatalf("recursive bundle metadata = %#v", metadata.Bundles)
+	}
+	if metadata.SourceTreeStatus != "complete" || metadata.SourceTreePath == "" {
+		t.Fatalf("source-tree metadata = %#v", metadata)
+	}
+	if metadata.Bundles[0].SourceMapStatus != "complete" || metadata.Bundles[1].SourceMapStatus != "complete" {
+		t.Fatalf("source-map statuses = %q, %q", metadata.Bundles[0].SourceMapStatus, metadata.Bundles[1].SourceMapStatus)
+	}
+	for _, path := range []string{"/entry.js", "/chunk.js", "/entry.js.map", "/chunk.js.map"} {
+		requestMu.Lock()
+		count := requests[path]
+		requestMu.Unlock()
+		if count != 1 {
+			t.Errorf("request count for %s = %d; want one", path, count)
+		}
+	}
+
+	for _, archivedBundle := range metadata.Bundles {
+		if len(archivedBundle.SourceMaps) != 1 || archivedBundle.SourceMaps[0].ArchivePath == "" {
+			t.Errorf("source map was not archived with bundle %q: %#v", archivedBundle.URL, archivedBundle.SourceMaps)
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(archiveRoot, filepath.FromSlash(archivedBundle.SourceMaps[0].ArchivePath))); err != nil {
+			t.Errorf("raw source map for %q is missing: %v", archivedBundle.URL, err)
+		}
+	}
+
+	sourceTree := filepath.Join(archiveRoot, filepath.FromSlash(metadata.SourceTreePath))
+	var recovered []archive.RecoveredSourceMetadata
+	sourceMetadata, err := os.ReadFile(filepath.Join(sourceTree, "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(sourceMetadata, &recovered); err != nil {
+		t.Fatal(err)
+	}
+	if len(recovered) != 3 {
+		t.Fatalf("recovered source versions = %d; want two shared.ts versions and chunk.ts", len(recovered))
+	}
+	sharedVersions := 0
+	for _, source := range recovered {
+		if source.SourcePath == "src/shared.ts" {
+			sharedVersions++
+		}
+	}
+	if sharedVersions != 2 {
+		t.Fatalf("shared source versions = %d; want conflicting contents retained", sharedVersions)
+	}
+}
+
+func TestRunPageRecordsDisallowedSourceMapWithoutRequestingIt(t *testing.T) {
+	disallowedRequests := make(chan struct{}, 1)
+	disallowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		disallowedRequests <- struct{}{}
+		_, _ = w.Write([]byte(`{"version":3,"sources":[],"mappings":""}`))
+	}))
+	defer disallowed.Close()
+
+	disallowedURL, err := url.Parse(disallowed.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceMapURL := "http://localhost:" + disallowedURL.Port() + "/app.js.map"
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/app.js"></script></head></html>`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		fmt.Fprintf(w, "//# sourceMappingURL=%s\n", sourceMapURL)
+	}))
+	defer source.Close()
+
+	site, page := testRegistry(t, source.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err == nil {
+		t.Fatal("RunPage() error = nil; want incomplete source-map capture error")
+	}
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if metadata.SourceTreeStatus != "partial" ||
+		len(metadata.Bundles) != 1 ||
+		len(metadata.Bundles[0].SourceMaps) != 1 ||
+		metadata.Bundles[0].SourceMaps[0].FetchStatus != "rejected" {
+		t.Fatalf("disallowed source-map metadata = %#v", metadata)
+	}
+	select {
+	case <-disallowedRequests:
+		t.Fatal("disallowed source-map host received a request")
+	default:
+	}
+	if state, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile); err != nil || state != nil {
+		t.Fatalf("incomplete source-map crawl advanced page state: %#v, %v", state, err)
 	}
 }
 

@@ -3,6 +3,7 @@ package crawler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	nethttp "net/http"
@@ -19,6 +20,7 @@ import (
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/html"
 	crawlerhttp "github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/http"
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/registry"
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/sourcemap"
 	gohtml "golang.org/x/net/html"
 )
 
@@ -151,17 +153,37 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 		BundleDiscoveryTruncated:   bundleDiscoveryTruncated,
 		BundleReferences:           bundleReferences,
 		BundleCaptureStatus:        "pending",
+		SourceTreeStatus:           "pending",
 	}
 	if bundleDiscoveryTruncated {
 		metadata.BundleDiscoveryStatus = "truncated"
 	}
 
 	budget := newAssetCaptureBudget()
-	bundles, bundleCaptureTruncated := captureBundles(ctx, site, page, response.Request.URL, headers, bundleReferences, budget)
+	bundles, recoveredSources, bundleCaptureTruncated := captureBundles(ctx, site, page, response.Request.URL, headers, bundleReferences, budget)
 	bundles, bundleArchiveErr := archive.WriteBundles(archiveRoot, page.Key, page.AccessProfile, metadata.CrawlID, bundles)
 	metadata.Bundles = bundles
 	metadata.BundleCaptureTruncated = bundleCaptureTruncated || bundleDiscoveryTruncated
 	metadata.BundleCaptureStatus = bundleCaptureStatus(bundles, metadata.BundleCaptureTruncated)
+	metadata.SourceTreeStatus = sourceTreeStatus(bundles, recoveredSources)
+	if len(recoveredSources) > 0 {
+		sourceTreePath, sourceTreeErr := archive.WriteSources(archiveRoot, page.Key, page.AccessProfile, metadata.CrawlID, recoveredSources)
+		if sourceTreeErr != nil {
+			metadata.SourceTreeStatus = "failed"
+			metadata.SourceTreeError = sourceTreeErr.Error()
+			bundleArchiveErr = errors.Join(bundleArchiveErr, fmt.Errorf("archive recovered sources: %w", sourceTreeErr))
+		} else {
+			archiveRootPath, rootErr := filepath.Abs(archiveRoot)
+			relativePath, relErr := filepath.Rel(archiveRootPath, sourceTreePath)
+			if rootErr != nil || relErr != nil {
+				metadata.SourceTreeStatus = "failed"
+				metadata.SourceTreeError = "recovered-source archive path could not be made relative"
+				bundleArchiveErr = errors.Join(bundleArchiveErr, fmt.Errorf("resolve recovered-source archive path: %w", errors.Join(rootErr, relErr)))
+			} else {
+				metadata.SourceTreePath = filepath.ToSlash(relativePath)
+			}
+		}
+	}
 	if page.ArchiveMiscAssets && classification == archive.IdentityMisc {
 		assets, truncated := captureMiscAssets(ctx, site, page, response.Request.URL, headers, parsedHTML, budget)
 		metadata.MiscAssets = assets
@@ -182,8 +204,9 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 		return fmt.Errorf("page archived, but bundle archival failed; last-success state not advanced: %w", bundleArchiveErr)
 	}
 	if metadata.BundleCaptureStatus != "complete" ||
+		(metadata.SourceTreeStatus != "complete" && metadata.SourceTreeStatus != "empty" && metadata.SourceTreeStatus != "not_found") ||
 		(page.ArchiveMiscAssets && classification == archive.IdentityMisc && metadata.MiscAssetCaptureStatus != "complete") {
-		return fmt.Errorf("page archived with incomplete asset capture; last-success state not advanced")
+		return fmt.Errorf("page archived with incomplete bundle or source-map capture; last-success state not advanced")
 	}
 	if err := archive.WritePageState(archiveRoot, nextState); err != nil {
 		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
@@ -285,66 +308,314 @@ func newAssetCaptureBudget() *assetCaptureBudget {
 	return &assetCaptureBudget{fetched: make(map[string]fetchedResource)}
 }
 
-func captureBundles(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, references []archive.BundleReference, budget *assetCaptureBudget) ([]archive.BundleMetadata, bool) {
+type bundleWorkItem struct {
+	reference        archive.BundleReference
+	referringPages   []string
+	referringBundles []string
+}
+
+type sourceMapResult struct {
+	metadata archive.SourceMapMetadata
+	sources  []sourcemap.Source
+}
+
+func captureBundles(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, references []archive.BundleReference, budget *assetCaptureBudget) ([]archive.BundleMetadata, []archive.RecoveredSource, bool) {
 	bundles := make([]archive.BundleMetadata, 0, len(references))
+	queue := make([]bundleWorkItem, 0, len(references))
+	queued := make(map[string]int, len(references))
+	processed := make(map[string]int, len(references))
 	truncated := false
+	pageReference := page.Key + "/" + page.AccessProfile
+
+	var addReference func(bundleWorkItem)
+	addReference = func(item bundleWorkItem) {
+		key := item.reference.URL
+		if index, exists := processed[key]; exists {
+			bundle := &bundles[index]
+			bundle.BundleNames = mergeStrings(bundle.BundleNames, item.reference.Names)
+			bundle.BundleSources = mergeStrings(bundle.BundleSources, item.reference.Sources)
+			bundle.ReferringPages = mergeStrings(bundle.ReferringPages, item.referringPages)
+			bundle.ReferringBundles = mergeStrings(bundle.ReferringBundles, item.referringBundles)
+			if bundle.BundleName == "" && len(bundle.BundleNames) > 0 {
+				bundle.BundleName = bundle.BundleNames[0]
+			}
+			return
+		}
+		if index, exists := queued[key]; exists {
+			queuedItem := &queue[index]
+			queuedItem.reference.Names = mergeStrings(queuedItem.reference.Names, item.reference.Names)
+			queuedItem.reference.Sources = mergeStrings(queuedItem.reference.Sources, item.reference.Sources)
+			queuedItem.referringPages = mergeStrings(queuedItem.referringPages, item.referringPages)
+			queuedItem.referringBundles = mergeStrings(queuedItem.referringBundles, item.referringBundles)
+			return
+		}
+		if len(queue) >= maxAssetsPerRun {
+			truncated = true
+			return
+		}
+		queued[key] = len(queue)
+		queue = append(queue, item)
+	}
+
 	for _, reference := range references {
-		bundle := archive.BundleMetadata{
-			BundleNames:     append([]string(nil), reference.Names...),
-			BundleSources:   append([]string(nil), reference.Sources...),
-			URL:             reference.URL,
-			FetchStatus:     "failed",
-			SourceMapStatus: "not_scanned",
-			ReferringPages:  []string{page.Key + "/" + page.AccessProfile},
+		item := bundleWorkItem{reference: reference, referringPages: []string{pageReference}}
+		addReference(item)
+	}
+
+	sourceMapReferences := make([][]string, 0, len(queue))
+	for index := 0; index < len(queue); index++ {
+		item := queue[index]
+		delete(queued, item.reference.URL)
+		bundleMetadata := archive.BundleMetadata{
+			BundleNames:      append([]string(nil), item.reference.Names...),
+			BundleSources:    append([]string(nil), item.reference.Sources...),
+			URL:              item.reference.URL,
+			FetchStatus:      "failed",
+			SourceMapStatus:  "not_found",
+			ReferringPages:   append([]string(nil), item.referringPages...),
+			ReferringBundles: append([]string(nil), item.referringBundles...),
 		}
-		if len(reference.Names) > 0 {
-			bundle.BundleName = reference.Names[0]
+		if len(item.reference.Names) > 0 {
+			bundleMetadata.BundleName = item.reference.Names[0]
 		}
-		if reference.PolicyStatus != "allowed" {
-			bundle.FetchStatus = "rejected"
-			bundle.FetchError = reference.PolicyError
-			bundles = append(bundles, bundle)
-			continue
-		}
-		parsedURL, err := url.Parse(reference.URL)
-		if err != nil {
-			bundle.FetchError = "bundle URL is invalid"
-			bundles = append(bundles, bundle)
-			continue
-		}
-		if page.AccessProfile == registry.Authenticated && parsedURL.Scheme != "https" {
-			bundle.FetchStatus = "rejected"
-			bundle.FetchError = "authenticated profile requires HTTPS bundles"
-			bundles = append(bundles, bundle)
+		if item.reference.PolicyStatus != "allowed" {
+			bundleMetadata.FetchStatus = "rejected"
+			bundleMetadata.FetchError = item.reference.PolicyError
+			processed[item.reference.URL] = len(bundles)
+			bundles = append(bundles, bundleMetadata)
+			sourceMapReferences = append(sourceMapReferences, nil)
 			continue
 		}
 
-		resource, exists := budget.fetched[reference.URL]
+		parsedURL, err := url.Parse(item.reference.URL)
+		if err != nil {
+			bundleMetadata.FetchError = "bundle URL is invalid"
+			processed[item.reference.URL] = len(bundles)
+			bundles = append(bundles, bundleMetadata)
+			sourceMapReferences = append(sourceMapReferences, nil)
+			continue
+		}
+		if page.AccessProfile == registry.Authenticated && parsedURL.Scheme != "https" {
+			bundleMetadata.FetchStatus = "rejected"
+			bundleMetadata.FetchError = "authenticated profile requires HTTPS bundles"
+			processed[item.reference.URL] = len(bundles)
+			bundles = append(bundles, bundleMetadata)
+			sourceMapReferences = append(sourceMapReferences, nil)
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			bundleMetadata.FetchStatus = "skipped"
+			bundleMetadata.FetchError = "crawl context canceled"
+			truncated = true
+			processed[item.reference.URL] = len(bundles)
+			bundles = append(bundles, bundleMetadata)
+			sourceMapReferences = append(sourceMapReferences, nil)
+			continue
+		}
+
+		resource, exists := budget.fetched[item.reference.URL]
 		if !exists {
-			resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, reference.URL, budget)
+			resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, item.reference.URL, budget)
 		}
 		if resource.Status == "archived" && strings.Contains(strings.ToLower(resource.ContentType), "text/html") {
 			resource.Status = "failed"
 			resource.Error = "bundle response was HTML, not JavaScript"
 			resource.Content = nil
-			budget.fetched[reference.URL] = resource
+			budget.fetched[item.reference.URL] = resource
 		}
-		bundle.ResponseURL = resource.ResponseURL
-		bundle.ContentType = resource.ContentType
-		bundle.ResponseStatus = resource.ResponseCode
-		bundle.ETag = resource.ETag
-		bundle.LastModified = resource.LastModified
-		bundle.FetchStatus = resource.Status
-		bundle.FetchError = resource.Error
+		bundleMetadata.ResponseURL = resource.ResponseURL
+		bundleMetadata.ContentType = resource.ContentType
+		bundleMetadata.ResponseStatus = resource.ResponseCode
+		bundleMetadata.ETag = resource.ETag
+		bundleMetadata.LastModified = resource.LastModified
+		bundleMetadata.FetchStatus = resource.Status
+		bundleMetadata.FetchError = resource.Error
 		if resource.Status == "archived" {
-			bundle.Content = resource.Content
+			bundleMetadata.Content = resource.Content
 		}
 		if resource.Status == "skipped" {
 			truncated = true
 		}
-		bundles = append(bundles, bundle)
+		bundleIndex := len(bundles)
+		processed[item.reference.URL] = bundleIndex
+		bundles = append(bundles, bundleMetadata)
+		var discoveredSourceMaps []string
+		if resource.Status == "archived" {
+			referenceBaseURL := parsedURL
+			if responseURL, parseErr := url.Parse(resource.ResponseURL); parseErr == nil &&
+				responseURL.Hostname() != "" && site.AllowsAssetURL(responseURL.String()) {
+				referenceBaseURL = responseURL
+			}
+			scan := bundle.ScanJavaScript(resource.Content, maxAssetsPerRun)
+			if scan.Truncated {
+				truncated = true
+			}
+			discoveredSourceMaps = scan.SourceMaps
+			for _, nestedURL := range scan.Bundles {
+				resolvedURL, resolveErr := normalizeBundleURL(referenceBaseURL, nestedURL)
+				reference := archive.BundleReference{
+					URL: nestedURL, Names: nil, Sources: nil, PolicyStatus: "rejected",
+					PolicyError: "invalid or unsupported nested bundle URL",
+				}
+				if resolveErr == nil {
+					reference.URL = resolvedURL
+					if site.AllowsAssetURL(resolvedURL) {
+						reference.PolicyStatus = "allowed"
+						reference.PolicyError = ""
+					} else {
+						reference.PolicyError = "nested bundle host is outside the asset-domain allowlist"
+					}
+				}
+				if reference.PolicyStatus == "allowed" {
+					nestedParsed, _ := url.Parse(resolvedURL)
+					if page.AccessProfile == registry.Authenticated && nestedParsed.Scheme != "https" {
+						reference.PolicyStatus = "rejected"
+						reference.PolicyError = "authenticated profile requires HTTPS bundles"
+					}
+				}
+				addReference(bundleWorkItem{
+					reference:        reference,
+					referringBundles: []string{item.reference.URL},
+				})
+			}
+		}
+		sourceMapReferences = append(sourceMapReferences, discoveredSourceMaps)
 	}
-	return bundles, truncated
+
+	recoveredSources := make([]archive.RecoveredSource, 0)
+	sourceMapCache := make(map[string]sourceMapResult)
+	sourceMapRequests := 0
+	for bundleIndex := range bundles {
+		bundleMetadata := &bundles[bundleIndex]
+		references := sourceMapReferences[bundleIndex]
+		if len(references) == 0 {
+			if bundleMetadata.FetchStatus == "archived" {
+				bundleMetadata.SourceMapStatus = "not_found"
+			}
+			continue
+		}
+
+		bundleMapsComplete := true
+		seenMaps := make(map[string]struct{}, len(references))
+		baseURL, _ := url.Parse(bundleMetadata.ResponseURL)
+		if baseURL == nil {
+			baseURL, _ = url.Parse(bundleMetadata.URL)
+		}
+		for _, rawMapURL := range references {
+			resolvedMapURL, resolveErr := normalizeBundleURL(baseURL, rawMapURL)
+			if resolveErr != nil {
+				bundleMapsComplete = false
+				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
+					URL: rawMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
+					Error: "invalid or unsupported source-map URL",
+				})
+				continue
+			}
+			if _, exists := seenMaps[resolvedMapURL]; exists {
+				continue
+			}
+			seenMaps[resolvedMapURL] = struct{}{}
+			if !site.AllowsAssetURL(resolvedMapURL) {
+				bundleMapsComplete = false
+				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
+					URL: resolvedMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
+					Error: "source-map host is outside the asset-domain allowlist",
+				})
+				continue
+			}
+			mapURL, _ := url.Parse(resolvedMapURL)
+			if page.AccessProfile == registry.Authenticated && mapURL.Scheme != "https" {
+				bundleMapsComplete = false
+				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
+					URL: resolvedMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
+					Error: "authenticated profile requires HTTPS source maps",
+				})
+				continue
+			}
+
+			result, cached := sourceMapCache[resolvedMapURL]
+			if !cached {
+				if sourceMapRequests >= maxAssetsPerRun {
+					result.metadata = archive.SourceMapMetadata{
+						URL: resolvedMapURL, FetchStatus: "skipped", ParseStatus: "not_attempted",
+						Error: "per-run source-map request limit reached",
+					}
+					truncated = true
+				} else {
+					sourceMapRequests++
+					resource := fetchAsset(ctx, site, page, pageURL, pageHeaders, resolvedMapURL, budget)
+					if resource.Status == "skipped" {
+						truncated = true
+					}
+					result.metadata = archive.SourceMapMetadata{
+						URL: resolvedMapURL, ResponseURL: resource.ResponseURL, ContentType: resource.ContentType,
+						ResponseStatus: resource.ResponseCode, ETag: resource.ETag, LastModified: resource.LastModified,
+						FetchStatus: resource.Status, ParseStatus: "not_attempted", Error: resource.Error,
+					}
+					if resource.Status == "archived" && strings.Contains(strings.ToLower(resource.ContentType), "text/html") {
+						result.metadata.FetchStatus = "failed"
+						result.metadata.Error = "source-map response was HTML, not JSON"
+					} else if resource.Status == "archived" {
+						result.metadata.Content = resource.Content
+						parsedSources, parseErr := sourcemap.Parse(resource.Content)
+						if parseErr != nil {
+							result.metadata.ParseStatus = "failed"
+							result.metadata.Error = "source-map JSON could not be parsed"
+						} else {
+							result.metadata.ParseStatus = "parsed"
+							result.metadata.SourceCount = len(parsedSources)
+							result.sources = parsedSources
+						}
+					}
+				}
+				sourceMapCache[resolvedMapURL] = result
+			}
+
+			copyMetadata := result.metadata
+			copyMetadata.Content = append([]byte(nil), result.metadata.Content...)
+			bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, copyMetadata)
+			if result.metadata.FetchStatus != "archived" || result.metadata.ParseStatus != "parsed" {
+				bundleMapsComplete = false
+				continue
+			}
+			for _, source := range result.sources {
+				recoveredSources = append(recoveredSources, archive.RecoveredSource{
+					Path: source.Path, Content: source.Content, SourceMapURL: resolvedMapURL,
+					BundleURL: bundleMetadata.URL, BundleName: bundleMetadata.BundleName,
+				})
+			}
+		}
+		if bundleMapsComplete {
+			bundleMetadata.SourceMapStatus = "complete"
+		} else {
+			bundleMetadata.SourceMapStatus = "partial"
+		}
+	}
+	return bundles, recoveredSources, truncated
+}
+
+func sourceTreeStatus(bundles []archive.BundleMetadata, sources []archive.RecoveredSource) string {
+	foundMap := false
+	complete := true
+	for _, bundleMetadata := range bundles {
+		if bundleMetadata.SourceMapStatus == "not_found" || bundleMetadata.SourceMapStatus == "not_scanned" {
+			continue
+		}
+		foundMap = true
+		if bundleMetadata.SourceMapStatus != "complete" {
+			complete = false
+		}
+	}
+	if !foundMap {
+		return "not_found"
+	}
+	if !complete {
+		return "partial"
+	}
+	if len(sources) == 0 {
+		return "empty"
+	}
+	return "complete"
 }
 
 func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, assetURL string, budget *assetCaptureBudget) fetchedResource {

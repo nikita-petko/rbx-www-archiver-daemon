@@ -86,6 +86,36 @@ func TestPageStatePersistsAndComparesChangesSeparately(t *testing.T) {
 	}
 }
 
+func TestPageStateIncludesSourceMapDigestsInAssetChanges(t *testing.T) {
+	first := PageMetadata{
+		CrawlID:                "run-1",
+		CrawledAt:              time.Date(2026, 12, 7, 23, 0, 0, 0, time.UTC),
+		RegistryKey:            "home",
+		AccessProfile:          "unauthenticated",
+		IdentityClassification: IdentityControl,
+		BundleCaptureStatus:    "complete",
+		Bundles: []BundleMetadata{{
+			URL: "https://www.roblox.com/app.js", FetchStatus: "archived", SHA256: "bundle-v1",
+			SourceMapStatus: "complete",
+			SourceMaps: []SourceMapMetadata{{
+				URL: "https://www.roblox.com/app.js.map", FetchStatus: "archived", ParseStatus: "parsed", SHA256: "map-v1",
+			}},
+		}},
+	}
+	_, previous := ComparePage(nil, first, []byte("<html></html>"))
+
+	second := first
+	second.CrawlID = "run-2"
+	second.CrawledAt = first.CrawledAt.Add(time.Minute)
+	second.Bundles = append([]BundleMetadata(nil), first.Bundles...)
+	second.Bundles[0].SourceMaps = append([]SourceMapMetadata(nil), first.Bundles[0].SourceMaps...)
+	second.Bundles[0].SourceMaps[0].SHA256 = "map-v2"
+	signals, _ := ComparePage(&previous, second, []byte("<html></html>"))
+	if !isTrue(signals.AssetSetChanged) || !isTrue(signals.Changed) {
+		t.Fatalf("source-map-only change signals = %#v", signals)
+	}
+}
+
 func isTrue(value *bool) bool {
 	return value != nil && *value
 }

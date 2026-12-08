@@ -46,3 +46,27 @@ func TestDiscoverRespectsReferenceLimit(t *testing.T) {
 		t.Fatalf("Discover() returned %d references, truncated=%t; want two and truncated", len(got), truncated)
 	}
 }
+
+func TestScanJavaScriptFindsNestedBundlesAndSourceMaps(t *testing.T) {
+	content := []byte(`
+		import("./chunks/async.js");
+		var worker = "/workers/render.mjs";
+		//# sourceMappingURL=../maps/main.js.map
+		/*# sourceMappingURL=main-inline.js.map */
+	`)
+	got := ScanJavaScript(content, 10)
+	if got.Truncated || strings.Join(got.Bundles, ",") != "./chunks/async.js,/workers/render.mjs" {
+		t.Fatalf("nested bundle refs = %#v", got)
+	}
+	if strings.Join(got.SourceMaps, ",") != "../maps/main.js.map,main-inline.js.map" {
+		t.Fatalf("source-map refs = %#v", got.SourceMaps)
+	}
+}
+
+func TestScanJavaScriptDeduplicatesAndCapsReferences(t *testing.T) {
+	content := []byte(`import("./a.js"); import("./a.js"); import("./b.js");`)
+	got := ScanJavaScript(content, 1)
+	if !got.Truncated || len(got.Bundles) != 1 || got.Bundles[0] != "./a.js" {
+		t.Fatalf("capped JavaScript refs = %#v", got)
+	}
+}

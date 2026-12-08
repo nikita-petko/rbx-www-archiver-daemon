@@ -12,24 +12,42 @@ import (
 )
 
 type BundleMetadata struct {
-	BundleName        string   `json:"bundle_name"`
-	BundleNameMissing bool     `json:"bundle_name_missing"`
-	BundleNames       []string `json:"declared_bundle_names,omitempty"`
-	BundleSources     []string `json:"bundle_sources,omitempty"`
-	URL               string   `json:"url"`
-	ResponseURL       string   `json:"response_url,omitempty"`
-	ContentType       string   `json:"content_type,omitempty"`
-	ResponseStatus    int      `json:"response_status,omitempty"`
-	ETag              string   `json:"etag,omitempty"`
-	LastModified      string   `json:"last_modified,omitempty"`
-	SHA256            string   `json:"sha256,omitempty"`
-	ContentVersion    string   `json:"content_version,omitempty"`
-	FetchStatus       string   `json:"fetch_status"`
-	FetchError        string   `json:"fetch_error,omitempty"`
-	SourceMapStatus   string   `json:"source_map_status"`
-	ReferringPages    []string `json:"referring_pages"`
-	ArchivePath       string   `json:"archive_path,omitempty"`
-	Content           []byte   `json:"-"`
+	BundleName        string              `json:"bundle_name"`
+	BundleNameMissing bool                `json:"bundle_name_missing"`
+	BundleNames       []string            `json:"declared_bundle_names,omitempty"`
+	BundleSources     []string            `json:"bundle_sources,omitempty"`
+	URL               string              `json:"url"`
+	ResponseURL       string              `json:"response_url,omitempty"`
+	ContentType       string              `json:"content_type,omitempty"`
+	ResponseStatus    int                 `json:"response_status,omitempty"`
+	ETag              string              `json:"etag,omitempty"`
+	LastModified      string              `json:"last_modified,omitempty"`
+	SHA256            string              `json:"sha256,omitempty"`
+	ContentVersion    string              `json:"content_version,omitempty"`
+	FetchStatus       string              `json:"fetch_status"`
+	FetchError        string              `json:"fetch_error,omitempty"`
+	SourceMapStatus   string              `json:"source_map_status"`
+	SourceMaps        []SourceMapMetadata `json:"source_maps,omitempty"`
+	ReferringPages    []string            `json:"referring_pages"`
+	ReferringBundles  []string            `json:"referring_bundles,omitempty"`
+	ArchivePath       string              `json:"archive_path,omitempty"`
+	Content           []byte              `json:"-"`
+}
+
+type SourceMapMetadata struct {
+	URL            string `json:"url"`
+	ResponseURL    string `json:"response_url,omitempty"`
+	ContentType    string `json:"content_type,omitempty"`
+	ResponseStatus int    `json:"response_status,omitempty"`
+	ETag           string `json:"etag,omitempty"`
+	LastModified   string `json:"last_modified,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	FetchStatus    string `json:"fetch_status"`
+	ParseStatus    string `json:"parse_status"`
+	SourceCount    int    `json:"source_count,omitempty"`
+	Error          string `json:"error,omitempty"`
+	ArchivePath    string `json:"archive_path,omitempty"`
+	Content        []byte `json:"-"`
 }
 
 func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []BundleMetadata) ([]BundleMetadata, error) {
@@ -119,6 +137,35 @@ func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 			markBundleArchiveFailure(bundle, err)
 			writeErrors = append(writeErrors, fmt.Errorf("write bundle content: %w", err))
 			continue
+		}
+		for mapIndex := range bundle.SourceMaps {
+			sourceMap := &bundle.SourceMaps[mapIndex]
+			if sourceMap.FetchStatus != "archived" {
+				continue
+			}
+			mapDigest := sha256.Sum256(sourceMap.Content)
+			sourceMap.SHA256 = hex.EncodeToString(mapDigest[:])
+			mapURLDigest := sha256.Sum256([]byte(sourceMap.URL))
+			mapFile := hex.EncodeToString(mapURLDigest[:8]) + "-" + sourceMap.SHA256 + ".map"
+			sourceMap.ArchivePath = filepath.ToSlash(filepath.Join(
+				"bundles",
+				safeSegment(bundle.BundleName),
+				safeSegment(accessProfile),
+				safeSegment(bundle.ContentVersion),
+				"observations",
+				safeSegment(registryKey),
+				safeSegment(crawlID),
+				hex.EncodeToString(observationID[:8]),
+				"source-maps",
+				mapFile,
+			))
+			if err := writeSyncedFile(filepath.Join(staging, "source-maps", mapFile), sourceMap.Content); err != nil {
+				sourceMap.FetchStatus = "archive_failed"
+				sourceMap.Error = err.Error()
+				sourceMap.ArchivePath = ""
+				bundle.SourceMapStatus = "partial"
+				writeErrors = append(writeErrors, fmt.Errorf("write raw source map: %w", err))
+			}
 		}
 		metadataJSON, err := json.MarshalIndent(bundle, "", "  ")
 		if err != nil {

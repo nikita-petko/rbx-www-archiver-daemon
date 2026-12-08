@@ -29,6 +29,7 @@ func TestWriteBundlesArchivesImmutableVersionWithFallbackName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if len(got) != 1 || got[0].BundleName == "" || !got[0].BundleNameMissing ||
 		got[0].SHA256 == "" || got[0].ContentVersion != got[0].SHA256 || got[0].ArchivePath == "" {
 		t.Fatalf("bundle metadata = %#v", got)
@@ -61,5 +62,58 @@ func TestWriteBundlesArchivesImmutableVersionWithFallbackName(t *testing.T) {
 	repeated, err := WriteBundles(root, registryKey, accessProfile, crawlID, input)
 	if err == nil || repeated[0].FetchStatus != "archive_failed" {
 		t.Fatalf("repeated bundle write = %#v, %v; want immutable archive error", repeated, err)
+	}
+}
+
+func TestWriteBundlesArchivesRawSourceMapsBesideBundle(t *testing.T) {
+	root := t.TempDir()
+	input := []BundleMetadata{{
+		BundleName:      "HomeBundle",
+		URL:             "https://www.roblox.com/app.js",
+		ResponseURL:     "https://www.roblox.com/app.js",
+		FetchStatus:     "archived",
+		SourceMapStatus: "complete",
+		ReferringPages:  []string{"home/unauthenticated"},
+		Content:         []byte("window.bundle = true;"),
+		SourceMaps: []SourceMapMetadata{{
+			URL:         "https://www.roblox.com/app.js.map",
+			ResponseURL: "https://www.roblox.com/app.js.map",
+			FetchStatus: "archived",
+			ParseStatus: "parsed",
+			Content:     []byte(`{"version":3,"sources":[],"mappings":""}`),
+		}},
+	}}
+
+	got, err := WriteBundles(root, "home", "unauthenticated", "run-1", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got[0].SourceMaps) != 1 || got[0].SourceMaps[0].SHA256 == "" || got[0].SourceMaps[0].ArchivePath == "" {
+		t.Fatalf("source-map metadata = %#v", got[0].SourceMaps)
+	}
+	bundlePath := filepath.Join(root, filepath.FromSlash(got[0].ArchivePath))
+	mapPath := filepath.Join(root, filepath.FromSlash(got[0].SourceMaps[0].ArchivePath))
+	if filepath.Dir(mapPath) != filepath.Join(filepath.Dir(bundlePath), "source-maps") {
+		t.Fatalf("source map path = %q; want next to bundle observation %q", mapPath, bundlePath)
+	}
+	mapContent, err := os.ReadFile(mapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(mapContent) != string(input[0].SourceMaps[0].Content) {
+		t.Fatalf("raw source map = %q; want %q", mapContent, input[0].SourceMaps[0].Content)
+	}
+
+	metadataBytes, err := os.ReadFile(filepath.Join(filepath.Dir(bundlePath), "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted BundleMetadata
+	if err := json.Unmarshal(metadataBytes, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if persisted.SourceMaps[0].ArchivePath != got[0].SourceMaps[0].ArchivePath ||
+		persisted.SourceMaps[0].SHA256 != got[0].SourceMaps[0].SHA256 {
+		t.Fatalf("persisted source-map metadata = %#v", persisted.SourceMaps)
 	}
 }

@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const pageMetadataSchemaVersion = 4
+const pageMetadataSchemaVersion = 5
 
 const (
 	IdentityControl  = "control"
@@ -46,6 +46,9 @@ type PageMetadata struct {
 	BundleCaptureStatus        string            `json:"bundle_capture_status"`
 	BundleCaptureTruncated     bool              `json:"bundle_capture_truncated,omitempty"`
 	Bundles                    []BundleMetadata  `json:"bundles,omitempty"`
+	SourceTreeStatus           string            `json:"source_tree_status"`
+	SourceTreePath             string            `json:"source_tree_path,omitempty"`
+	SourceTreeError            string            `json:"source_tree_error,omitempty"`
 	ChangeSignals              PageChangeSignals `json:"change_signals"`
 	RawHTMLSHA256              string            `json:"raw_html_sha256"`
 	CanonicalPageSHA256        string            `json:"canonical_page_sha256"`

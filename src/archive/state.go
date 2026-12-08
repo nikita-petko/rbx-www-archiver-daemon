@@ -186,12 +186,26 @@ func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
 		if bundle.FetchStatus != "archived" {
 			return "", false
 		}
+		if bundle.SourceMapStatus == "partial" || bundle.SourceMapStatus == "failed" {
+			return "", false
+		}
 		digest := bundle.SHA256
 		if digest == "" {
 			bundleDigest := sha256.Sum256(bundle.Content)
 			digest = hex.EncodeToString(bundleDigest[:])
 		}
 		assets = append(assets, assetDigestInput{URL: bundle.URL, Kind: "javascript-bundle", SHA256: digest})
+		for _, sourceMap := range bundle.SourceMaps {
+			if sourceMap.FetchStatus != "archived" || sourceMap.ParseStatus != "parsed" {
+				return "", false
+			}
+			mapDigest := sourceMap.SHA256
+			if mapDigest == "" {
+				mapHash := sha256.Sum256(sourceMap.Content)
+				mapDigest = hex.EncodeToString(mapHash[:])
+			}
+			assets = append(assets, assetDigestInput{URL: sourceMap.URL, Kind: "source-map", SHA256: mapDigest})
+		}
 	}
 	if metadata.IdentityClassification == IdentityMisc && metadata.MiscAssetCaptureEnabled {
 		if metadata.MiscAssetCaptureStatus != "complete" {
