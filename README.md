@@ -133,6 +133,19 @@ failure; the crawler does not switch endpoints to bypass the denial.
 Failed attempts are recorded as JSON under `failures/`; with a Git-managed
 archive, these records are kept in `.git/archiver-run-failures/`. They never
 advance the last-success state.
+
+Each successful page/profile run updates stable paths under
+`current/<page-key>/<access-profile>/`: `page.html`, `sources/files/`,
+`bundles/`, and optional `assets/`. Git commits include these paths, so Git
+diffs show updates and removed files. `metadata.json` and source metadata
+refer to the immutable crawl artifacts. Historical snapshots remain under
+`pages/`, `sources/`, `bundles/`, and `assets/`; existing archives are not
+migrated. Without Git, the current view shows the latest successful run and
+the immutable snapshots retain prior observations. Incomplete runs leave the
+current view unchanged. Conflicting source contents remain separate under
+`sources/conflicts/`; duplicate bundle names are disambiguated by URL hash.
+With Git enabled, uncommitted or ignored changes in the current view are not
+overwritten.
 Recursive bundle discovery is limited to eight nested levels; deeper
 references are recorded as skipped rather than fetched. For example:
 

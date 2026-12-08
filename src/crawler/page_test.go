@@ -305,6 +305,142 @@ func TestRunPageCommitsCompleteArchiveWhenGitIntegrationEnabled(t *testing.T) {
 	}
 }
 
+func TestRunPageCurrentViewTracksUpdatesAndRollsBackFailures(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+	var version atomic.Int32
+	version.Store(1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := version.Load()
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="Home"><script src="/app.js"></script></head><body>version %d</body></html>`, current)
+		case "/app.js":
+			if current == 3 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = fmt.Fprintf(w, "window.version = %d;\n//# sourceMappingURL=app.js.map\n", current)
+		case "/app.js.map":
+			if current == 1 {
+				_, _ = w.Write([]byte(`{"version":3,"sources":["src/app.ts","src/removed.ts"],"sourcesContent":["first","removed"],"mappings":""}`))
+			} else {
+				_, _ = w.Write([]byte(`{"version":3,"sources":["src/app.ts"],"sourcesContent":["second"],"mappings":""}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	root := t.TempDir()
+	options := RunOptions{GitIntegrationEnabled: true}
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+		t.Fatal(err)
+	}
+	firstState, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version.Store(2)
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+		t.Fatal(err)
+	}
+	current := "current/test-page/unauthenticated/"
+	for _, test := range []struct{ file, first, second string }{
+		{"sources/files/src/app.ts", "first", "second"},
+	} {
+		old := gitTestOutput(t, root, "show", "HEAD~1:"+current+test.file)
+		now := gitTestOutput(t, root, "show", "HEAD:"+current+test.file)
+		if string(old) != test.first || string(now) != test.second {
+			t.Fatalf("%s history = %q, %q", test.file, old, now)
+		}
+	}
+	diff := string(gitTestOutput(t, root, "diff", "--name-status", "HEAD~1", "HEAD", "--", current))
+	if !strings.Contains(diff, "M\t"+current+"page.html") ||
+		!strings.Contains(diff, "M\t"+current+"sources/files/src/app.ts") ||
+		!strings.Contains(diff, "D\t"+current+"sources/files/src/removed.ts") ||
+		!strings.Contains(diff, "M\t"+current+"bundles/") ||
+		!strings.Contains(diff, "/bundle.js") {
+		t.Fatalf("stable current diff = %s", diff)
+	}
+	if _, err := os.Stat(filepath.Join(root, "pages", page.Key, page.AccessProfile, "Home", firstState.LastSuccessfulCrawlID, "page.html")); err != nil {
+		t.Fatalf("first immutable snapshot missing: %v", err)
+	}
+	before, err := os.ReadFile(filepath.Join(root, current, "page.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version.Store(3)
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err == nil {
+		t.Fatal("incomplete capture succeeded")
+	}
+	after, err := os.ReadFile(filepath.Join(root, current, "page.html"))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("current page changed after incomplete capture: %q, %v", after, err)
+	}
+	version.Store(4)
+	hook := filepath.Join(root, ".git", "hooks", "pre-commit")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err == nil {
+		t.Fatal("commit hook failure succeeded")
+	}
+	after, err = os.ReadFile(filepath.Join(root, current, "page.html"))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("current page changed after commit failure: %q, %v", after, err)
+	}
+	if err := os.Remove(hook); err != nil {
+		t.Fatal(err)
+	}
+	currentPage := filepath.Join(root, current, "page.html")
+	if err := os.WriteFile(currentPage, []byte("manual edit"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err == nil || !strings.Contains(err.Error(), "uncommitted") {
+		t.Fatalf("manual edit protection error = %v", err)
+	}
+	after, err = os.ReadFile(currentPage)
+	if err != nil || string(after) != "manual edit" {
+		t.Fatalf("manual edit was overwritten: %q, %v", after, err)
+	}
+}
+
+func TestRunPageCurrentViewWithoutGit(t *testing.T) {
+	var version atomic.Int32
+	version.Store(1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="Home"></head><body>%d</body></html>`, version.Load())
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	root := t.TempDir()
+	if err := RunPage(context.Background(), site, page, root); err != nil {
+		t.Fatal(err)
+	}
+	first, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version.Store(2)
+	if err := RunPage(context.Background(), site, page, root); err != nil {
+		t.Fatal(err)
+	}
+	current, err := os.ReadFile(filepath.Join(root, "current", page.Key, page.AccessProfile, "page.html"))
+	if err != nil || !strings.Contains(string(current), "<body>2</body>") {
+		t.Fatalf("current HTML = %q, %v", current, err)
+	}
+	historical, err := os.ReadFile(filepath.Join(root, "pages", page.Key, page.AccessProfile, "Home", first.LastSuccessfulCrawlID, "page.html"))
+	if err != nil || !strings.Contains(string(historical), "<body>1</body>") {
+		t.Fatalf("historical HTML = %q, %v", historical, err)
+	}
+}
+
 func TestRunPageValidatesGitHubConfigurationBeforeFetching(t *testing.T) {
 	requests := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -355,18 +355,35 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return fmt.Errorf("page archived with incomplete bundle or source-map capture; last-success state not advanced")
 	}
 	if options.GitIntegrationEnabled {
-		glog.V(51).Infof("Local Git commit starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 		unlock, err := lockArchiveGitRun(archiveRoot)
 		if err != nil {
 			return fmt.Errorf("lock archive Git operations: %w", err)
 		}
 		defer unlock()
+		if err := archive.CheckCurrentPageClean(ctx, archiveRoot, page.Key, page.AccessProfile); err != nil {
+			return fmt.Errorf("check current archive before update: %w", err)
+		}
+	}
 
-		paths := pageRunGitPaths(page, metadata, pageSnapshotPath)
+	current, err := archive.PublishCurrentPage(archiveRoot, metadata, pageSnapshotPath)
+	if err != nil {
+		return fmt.Errorf("publish current page archive: %w", err)
+	}
+	currentCommitted := false
+	defer func() {
+		if err := current.Finish(currentCommitted); err != nil {
+			runErr = errors.Join(runErr, err)
+		}
+	}()
+
+	if options.GitIntegrationEnabled {
+		glog.V(51).Infof("Local Git commit starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
+		paths := append(pageRunGitPaths(page, metadata, pageSnapshotPath), current.Path)
 		message := fmt.Sprintf("Archive page %s (%s) crawl %s", page.Key, page.AccessProfile, metadata.CrawlID)
 		if err := archive.CommitPageRun(ctx, archiveRoot, message, paths, nextState); err != nil {
 			return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)
 		}
+		currentCommitted = true
 		glog.V(51).Infof("Local Git commit completed page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 		if options.GitHubIntegrationEnabled {
 			glog.V(51).Infof("GitHub sync starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
@@ -392,6 +409,8 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		}
 	} else if err := archive.WritePageState(archiveRoot, nextState); err != nil {
 		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
+	} else {
+		currentCommitted = true
 	}
 
 	return nil

@@ -14,6 +14,44 @@ import (
 
 var gitRootLocks sync.Map
 
+func CheckCurrentPageClean(ctx context.Context, root, registryKey, accessProfile string) error {
+	rootPath, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve archive root: %w", err)
+	}
+	rootPath, err = filepath.EvalSymlinks(rootPath)
+	if err != nil {
+		return fmt.Errorf("resolve archive root symlinks: %w", err)
+	}
+	if err := ensureArchiveRepository(ctx, rootPath); err != nil {
+		return err
+	}
+	if err := ensureCleanGitIndex(ctx, rootPath); err != nil {
+		return err
+	}
+	current := filepath.ToSlash(filepath.Join("current", safeSegment(registryKey), safeSegment(accessProfile)))
+	if _, err := os.Lstat(filepath.Join(rootPath, filepath.FromSlash(current))); os.IsNotExist(err) {
+		tracked, err := runGit(ctx, rootPath, "ls-files", "--", current)
+		if err != nil {
+			return fmt.Errorf("check tracked current archive: %w", err)
+		}
+		if len(bytes.TrimSpace(tracked)) != 0 {
+			return fmt.Errorf("current archive has uncommitted deletions; refusing to overwrite it")
+		}
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("check current archive path: %w", err)
+	}
+	status, err := runGit(ctx, rootPath, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", current)
+	if err != nil {
+		return fmt.Errorf("check current archive worktree: %w", err)
+	}
+	if len(bytes.TrimSpace(status)) != 0 {
+		return fmt.Errorf("current archive has uncommitted or ignored changes; refusing to overwrite it")
+	}
+	return nil
+}
+
 func CommitPageRun(ctx context.Context, root, message string, paths []string, state PageState) error {
 	if strings.TrimSpace(root) == "" || strings.TrimSpace(message) == "" || len(paths) == 0 {
 		return fmt.Errorf("archive root, commit message, and page artifact paths are required")
