@@ -67,7 +67,7 @@ func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 	var writeErrors []error
 	for index := range results {
 		bundle := &results[index]
-		if bundle.FetchStatus != "archived" {
+		if bundle.FetchStatus != "archived" && bundle.FetchStatus != "not_modified" {
 			continue
 		}
 		if bundle.URL == "" {

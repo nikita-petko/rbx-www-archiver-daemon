@@ -368,6 +368,86 @@ func TestRunPageRecursivelyArchivesBundlesSourceMapsAndRecoveredSources(t *testi
 	}
 }
 
+func TestRunPageUsesBundleValidatorAndArchives304BodyFromPriorObservation(t *testing.T) {
+	requestCount := 0
+	var requestMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/app.js"></script></head></html>`))
+			return
+		}
+		requestMu.Lock()
+		requestCount++
+		currentRequest := requestCount
+		requestMu.Unlock()
+		if currentRequest == 1 {
+			if got := r.Header.Get("If-None-Match"); got != "" {
+				t.Errorf("first request If-None-Match = %q; want empty", got)
+			}
+			w.Header().Set("Content-Type", "application/javascript")
+			w.Header().Set("ETag", `"bundle-v1"`)
+			_, _ = w.Write([]byte("window.bundle = 'stable';"))
+			return
+		}
+		if got := r.Header.Get("If-None-Match"); got != `"bundle-v1"` {
+			t.Errorf("second request If-None-Match = %q; want stored ETag", got)
+		}
+		w.Header().Set("ETag", `"bundle-v1"`)
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatal(err)
+	}
+	firstState, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+	if err != nil || firstState == nil || len(firstState.BundleValidators) != 1 {
+		t.Fatalf("first-run bundle validators = %#v, %v", firstState, err)
+	}
+	if firstState.BundleValidators[0].ETag != `"bundle-v1"` || firstState.BundleValidators[0].ArchivePath == "" {
+		t.Fatalf("persisted bundle validator = %#v", firstState.BundleValidators[0])
+	}
+
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatal(err)
+	}
+	secondState, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+	if err != nil || secondState == nil {
+		t.Fatalf("second-run page state = %#v, %v", secondState, err)
+	}
+	requestMu.Lock()
+	gotRequestCount := requestCount
+	requestMu.Unlock()
+	if gotRequestCount != 2 {
+		t.Fatalf("bundle request count = %d; want two", gotRequestCount)
+	}
+	metadata := readSnapshotMetadataForCrawl(t, archiveRoot, secondState.LastSuccessfulCrawlID)
+	if metadata.BundleCaptureStatus != "complete" || len(metadata.Bundles) != 1 {
+		t.Fatalf("304 bundle capture metadata = %#v", metadata.Bundles)
+	}
+	bundleMetadata := metadata.Bundles[0]
+	if bundleMetadata.FetchStatus != "not_modified" || bundleMetadata.ResponseStatus != http.StatusNotModified ||
+		bundleMetadata.SHA256 != firstState.BundleValidators[0].SHA256 {
+		t.Fatalf("304 bundle metadata = %#v", bundleMetadata)
+	}
+	body, err := os.ReadFile(filepath.Join(archiveRoot, filepath.FromSlash(bundleMetadata.ArchivePath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "window.bundle = 'stable';" {
+		t.Fatalf("reused bundle body = %q", body)
+	}
+	if !isFalseChange(metadata.ChangeSignals.AssetSetChanged) || !isFalseChange(metadata.ChangeSignals.Changed) {
+		t.Fatalf("unchanged 304 change signals = %#v", metadata.ChangeSignals)
+	}
+	if secondState.BundleValidators[0].ArchivePath != bundleMetadata.ArchivePath {
+		t.Fatalf("page state validator points at %q; want latest observation %q", secondState.BundleValidators[0].ArchivePath, bundleMetadata.ArchivePath)
+	}
+}
+
 func TestRunPageRecordsDisallowedSourceMapWithoutRequestingIt(t *testing.T) {
 	disallowedRequests := make(chan struct{}, 1)
 	disallowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

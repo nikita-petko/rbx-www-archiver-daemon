@@ -3,6 +3,8 @@ package crawler
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -160,7 +162,7 @@ func RunPage(ctx context.Context, site *registry.Registry, page registry.Page, a
 	}
 
 	budget := newAssetCaptureBudget()
-	bundles, recoveredSources, bundleCaptureTruncated := captureBundles(ctx, site, page, response.Request.URL, headers, bundleReferences, budget)
+	bundles, recoveredSources, bundleCaptureTruncated := captureBundles(ctx, site, page, response.Request.URL, headers, bundleReferences, budget, archiveRoot, previousState)
 	bundles, bundleArchiveErr := archive.WriteBundles(archiveRoot, page.Key, page.AccessProfile, metadata.CrawlID, bundles)
 	metadata.Bundles = bundles
 	metadata.BundleCaptureTruncated = bundleCaptureTruncated || bundleDiscoveryTruncated
@@ -304,6 +306,11 @@ type fetchedResource struct {
 	Error        string
 }
 
+type assetValidators struct {
+	etag         string
+	lastModified string
+}
+
 func newAssetCaptureBudget() *assetCaptureBudget {
 	return &assetCaptureBudget{fetched: make(map[string]fetchedResource)}
 }
@@ -319,13 +326,19 @@ type sourceMapResult struct {
 	sources  []sourcemap.Source
 }
 
-func captureBundles(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, references []archive.BundleReference, budget *assetCaptureBudget) ([]archive.BundleMetadata, []archive.RecoveredSource, bool) {
+func captureBundles(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, references []archive.BundleReference, budget *assetCaptureBudget, archiveRoot string, previousState *archive.PageState) ([]archive.BundleMetadata, []archive.RecoveredSource, bool) {
 	bundles := make([]archive.BundleMetadata, 0, len(references))
 	queue := make([]bundleWorkItem, 0, len(references))
 	queued := make(map[string]int, len(references))
 	processed := make(map[string]int, len(references))
 	truncated := false
 	pageReference := page.Key + "/" + page.AccessProfile
+	previousValidators := make(map[string]archive.BundleValidatorState)
+	if previousState != nil {
+		for _, validator := range previousState.BundleValidators {
+			previousValidators[validator.URL] = validator
+		}
+	}
 
 	var addReference func(bundleWorkItem)
 	addReference = func(item bundleWorkItem) {
@@ -413,22 +426,54 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 			continue
 		}
 
+		validator, hasValidator := previousValidators[item.reference.URL]
+		var conditional *assetValidators
+		if hasValidator && (validator.ETag != "" || validator.LastModified != "") {
+			conditional = &assetValidators{etag: validator.ETag, lastModified: validator.LastModified}
+		}
 		resource, exists := budget.fetched[item.reference.URL]
 		if !exists {
-			resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, item.reference.URL, budget)
+			resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, item.reference.URL, budget, conditional)
+		}
+		fetchStatus := resource.Status
+		if resource.Status == "not_modified" {
+			content, readErr := readPreviousBundleContent(archiveRoot, validator)
+			validatorMismatch := hasValidator && validator.ResponseURL != "" && resource.ResponseURL != validator.ResponseURL
+			if validator.ETag != "" && resource.ETag != "" && validator.ETag != resource.ETag {
+				validatorMismatch = true
+			} else if validator.ETag == "" && validator.LastModified != "" &&
+				resource.LastModified != "" && validator.LastModified != resource.LastModified {
+				validatorMismatch = true
+			}
+			if !hasValidator || readErr != nil || validatorMismatch {
+				resource.Status = "failed"
+				resource.Error = "304 response did not validate the previous archived bundle"
+				fetchStatus = "failed"
+			} else {
+				resource.Status = "archived"
+				resource.Content = content
+				if resource.ETag == "" {
+					resource.ETag = validator.ETag
+				}
+				if resource.LastModified == "" {
+					resource.LastModified = validator.LastModified
+				}
+				budget.fetched[item.reference.URL] = resource
+			}
 		}
 		if resource.Status == "archived" && strings.Contains(strings.ToLower(resource.ContentType), "text/html") {
 			resource.Status = "failed"
 			resource.Error = "bundle response was HTML, not JavaScript"
 			resource.Content = nil
 			budget.fetched[item.reference.URL] = resource
+			fetchStatus = "failed"
 		}
 		bundleMetadata.ResponseURL = resource.ResponseURL
 		bundleMetadata.ContentType = resource.ContentType
 		bundleMetadata.ResponseStatus = resource.ResponseCode
 		bundleMetadata.ETag = resource.ETag
 		bundleMetadata.LastModified = resource.LastModified
-		bundleMetadata.FetchStatus = resource.Status
+		bundleMetadata.FetchStatus = fetchStatus
 		bundleMetadata.FetchError = resource.Error
 		if resource.Status == "archived" {
 			bundleMetadata.Content = resource.Content
@@ -543,7 +588,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 					truncated = true
 				} else {
 					sourceMapRequests++
-					resource := fetchAsset(ctx, site, page, pageURL, pageHeaders, resolvedMapURL, budget)
+					resource := fetchAsset(ctx, site, page, pageURL, pageHeaders, resolvedMapURL, budget, nil)
 					if resource.Status == "skipped" {
 						truncated = true
 					}
@@ -618,7 +663,7 @@ func sourceTreeStatus(bundles []archive.BundleMetadata, sources []archive.Recove
 	return "complete"
 }
 
-func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, assetURL string, budget *assetCaptureBudget) fetchedResource {
+func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, assetURL string, budget *assetCaptureBudget, validators *assetValidators) fetchedResource {
 	if cached, exists := budget.fetched[assetURL]; exists {
 		return cached
 	}
@@ -649,6 +694,16 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		parsedURL.Scheme == "https" &&
 		strings.EqualFold(parsedURL.Host, pageURL.Host) {
 		headers.Set("Cookie", pageHeaders.Get("Cookie"))
+	}
+	if validators != nil {
+		if strings.ContainsAny(validators.etag+validators.lastModified, "\r\n") {
+			return fetchedResource{Status: "failed", Error: "stored asset validator contains invalid characters"}
+		}
+		if validators.etag != "" {
+			headers.Set("If-None-Match", validators.etag)
+		} else if validators.lastModified != "" {
+			headers.Set("If-Modified-Since", validators.lastModified)
+		}
 	}
 
 	response, requestErr := crawlerhttp.DoWithRedirectPolicy(
@@ -681,6 +736,22 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	if response.Request != nil {
 		resource.ResponseURL = response.Request.URL.String()
 	}
+	if response.Request == nil || !site.AllowsAssetURL(response.Request.URL.String()) {
+		resource.Status = "failed"
+		resource.Error = "asset final URL is outside the asset-domain allowlist"
+		budget.fetched[assetURL] = resource
+		return resource
+	}
+	if response.StatusCode == nethttp.StatusNotModified {
+		if validators == nil || (validators.etag == "" && validators.lastModified == "") {
+			resource.Status = "failed"
+			resource.Error = "asset returned 304 without a stored validator"
+		} else {
+			resource.Status = "not_modified"
+		}
+		budget.fetched[assetURL] = resource
+		return resource
+	}
 	if response.StatusCode != nethttp.StatusOK {
 		resource.Status = "failed"
 		resource.Error = fmt.Sprintf("asset returned HTTP status %d", response.StatusCode)
@@ -690,13 +761,6 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		budget.fetched[assetURL] = resource
 		return resource
 	}
-	if response.Request == nil || !site.AllowsAssetURL(response.Request.URL.String()) {
-		resource.Status = "failed"
-		resource.Error = "asset final URL is outside the asset-domain allowlist"
-		budget.fetched[assetURL] = resource
-		return resource
-	}
-
 	content, readErr := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
 	budget.totalBytes += int64(len(content))
 	if readErr != nil {
@@ -718,6 +782,54 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	return resource
 }
 
+func readPreviousBundleContent(root string, state archive.BundleValidatorState) ([]byte, error) {
+	if state.SHA256 == "" || state.ArchivePath == "" ||
+		filepath.IsAbs(state.ArchivePath) || strings.Contains(state.ArchivePath, "\\") {
+		return nil, fmt.Errorf("previous bundle path or digest is invalid")
+	}
+	relativePath := filepath.Clean(filepath.FromSlash(state.ArchivePath))
+	if relativePath == "." || relativePath == ".." ||
+		strings.HasPrefix(relativePath, ".."+string(filepath.Separator)) ||
+		!strings.HasPrefix(filepath.ToSlash(relativePath), "bundles/") ||
+		filepath.Base(relativePath) != "bundle.js" {
+		return nil, fmt.Errorf("previous bundle path is outside the bundle archive")
+	}
+	rootPath, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve archive root: %w", err)
+	}
+	rootPath, err = filepath.EvalSymlinks(rootPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve archive root symlinks: %w", err)
+	}
+	bundlePath, err := filepath.EvalSymlinks(filepath.Join(rootPath, relativePath))
+	if err != nil {
+		return nil, fmt.Errorf("resolve previous bundle: %w", err)
+	}
+	withinRoot, err := filepath.Rel(rootPath, bundlePath)
+	if err != nil || withinRoot == ".." || strings.HasPrefix(withinRoot, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("previous bundle resolves outside the archive root")
+	}
+	file, err := os.Open(bundlePath)
+	if err != nil {
+		return nil, fmt.Errorf("open previous bundle: %w", err)
+	}
+	defer file.Close()
+
+	content, err := io.ReadAll(io.LimitReader(file, maxAssetResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read previous bundle: %w", err)
+	}
+	if len(content) > maxAssetResponseBytes {
+		return nil, fmt.Errorf("previous bundle exceeds the asset response limit")
+	}
+	digest := sha256.Sum256(content)
+	if hex.EncodeToString(digest[:]) != state.SHA256 {
+		return nil, fmt.Errorf("previous bundle digest does not match page state")
+	}
+	return content, nil
+}
+
 func miscAssetFromResource(assetURL, kind string, resource fetchedResource) archive.MiscAsset {
 	return archive.MiscAsset{
 		URL: assetURL, Kind: kind, Status: resource.Status,
@@ -728,7 +840,7 @@ func miscAssetFromResource(assetURL, kind string, resource fetchedResource) arch
 func bundleCaptureStatus(bundles []archive.BundleMetadata, truncated bool) string {
 	archived := 0
 	for _, bundle := range bundles {
-		if bundle.FetchStatus == "archived" {
+		if bundle.FetchStatus == "archived" || bundle.FetchStatus == "not_modified" {
 			archived++
 		} else {
 			truncated = true
@@ -797,7 +909,7 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 				})
 				break
 			}
-			resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, assetURL, budget)
+			resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, assetURL, budget, nil)
 		}
 		assets = append(assets, miscAssetFromResource(assetURL, reference.kind, resource))
 		if resource.Status == "skipped" {

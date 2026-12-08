@@ -1,6 +1,8 @@
 package archive
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -113,6 +115,37 @@ func TestPageStateIncludesSourceMapDigestsInAssetChanges(t *testing.T) {
 	signals, _ := ComparePage(&previous, second, []byte("<html></html>"))
 	if !isTrue(signals.AssetSetChanged) || !isTrue(signals.Changed) {
 		t.Fatalf("source-map-only change signals = %#v", signals)
+	}
+}
+
+func TestReadPageStateMigratesVersionTwoWithoutBundleValidators(t *testing.T) {
+	root := t.TempDir()
+	statePath := pageStatePath(root, "home", "unauthenticated")
+	if err := os.MkdirAll(filepath.Dir(statePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(`{
+		"schema_version": 2,
+		"registry_key": "home",
+		"access_profile": "unauthenticated",
+		"last_successful_crawl_id": "run-1",
+		"last_successful_at": "2026-12-07T23:00:00Z",
+		"canonical_page_sha256": "page-digest",
+		"identity_classification": "control",
+		"asset_set_sha256": "asset-digest",
+		"asset_set_crawl_id": "run-1"
+	}`)
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := ReadPageState(root, "home", "unauthenticated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.SchemaVersion != pageStateSchemaVersion || state.AssetSetSHA256 != "asset-digest" ||
+		len(state.BundleValidators) != 0 {
+		t.Fatalf("migrated page state = %#v", state)
 	}
 }
 

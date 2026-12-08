@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const pageStateSchemaVersion = 2
+const pageStateSchemaVersion = 3
 
 type PageChangeSignals struct {
 	BaselineAvailable  bool   `json:"baseline_available"`
@@ -26,16 +26,26 @@ type PageChangeSignals struct {
 }
 
 type PageState struct {
-	SchemaVersion            int       `json:"schema_version"`
-	RegistryKey              string    `json:"registry_key"`
-	AccessProfile            string    `json:"access_profile"`
-	LastSuccessfulCrawlID    string    `json:"last_successful_crawl_id"`
-	LastSuccessfulAt         time.Time `json:"last_successful_at"`
-	CanonicalPageSHA256      string    `json:"canonical_page_sha256"`
-	IdentityClassification   string    `json:"identity_classification"`
-	ObservedInternalPageName string    `json:"observed_internal_page_name,omitempty"`
-	AssetSetSHA256           string    `json:"asset_set_sha256,omitempty"`
-	AssetSetCrawlID          string    `json:"asset_set_crawl_id,omitempty"`
+	SchemaVersion            int                    `json:"schema_version"`
+	RegistryKey              string                 `json:"registry_key"`
+	AccessProfile            string                 `json:"access_profile"`
+	LastSuccessfulCrawlID    string                 `json:"last_successful_crawl_id"`
+	LastSuccessfulAt         time.Time              `json:"last_successful_at"`
+	CanonicalPageSHA256      string                 `json:"canonical_page_sha256"`
+	IdentityClassification   string                 `json:"identity_classification"`
+	ObservedInternalPageName string                 `json:"observed_internal_page_name,omitempty"`
+	AssetSetSHA256           string                 `json:"asset_set_sha256,omitempty"`
+	AssetSetCrawlID          string                 `json:"asset_set_crawl_id,omitempty"`
+	BundleValidators         []BundleValidatorState `json:"bundle_validators,omitempty"`
+}
+
+type BundleValidatorState struct {
+	URL          string `json:"url"`
+	ResponseURL  string `json:"response_url,omitempty"`
+	ETag         string `json:"etag,omitempty"`
+	LastModified string `json:"last_modified,omitempty"`
+	SHA256       string `json:"sha256"`
+	ArchivePath  string `json:"archive_path"`
 }
 
 type assetDigestInput struct {
@@ -70,9 +80,19 @@ func ReadPageState(root, registryKey, accessProfile string) (*PageState, error) 
 	if state.SchemaVersion == 1 {
 		state.AssetSetSHA256 = ""
 		state.AssetSetCrawlID = ""
+		state.BundleValidators = nil
+		state.SchemaVersion = pageStateSchemaVersion
+	} else if state.SchemaVersion == 2 {
+		state.BundleValidators = nil
 		state.SchemaVersion = pageStateSchemaVersion
 	} else if state.SchemaVersion != pageStateSchemaVersion {
 		return nil, fmt.Errorf("page state at %q is invalid or incompatible", path)
+	}
+	for _, validator := range state.BundleValidators {
+		if validator.URL == "" || validator.SHA256 == "" || validator.ArchivePath == "" ||
+			strings.ContainsAny(validator.ETag+validator.LastModified, "\r\n") {
+			return nil, fmt.Errorf("page state at %q has an invalid bundle validator", path)
+		}
 	}
 	return &state, nil
 }
@@ -123,10 +143,24 @@ func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (Pa
 
 		current.AssetSetSHA256 = previous.AssetSetSHA256
 		current.AssetSetCrawlID = previous.AssetSetCrawlID
+		current.BundleValidators = append([]BundleValidatorState(nil), previous.BundleValidators...)
 	}
 	if assetDigest, comparable := relevantAssetSetDigest(metadata); comparable {
 		current.AssetSetSHA256 = assetDigest
 		current.AssetSetCrawlID = metadata.CrawlID
+	}
+	if metadata.BundleCaptureStatus == "complete" {
+		current.BundleValidators = make([]BundleValidatorState, 0, len(metadata.Bundles))
+		for _, bundle := range metadata.Bundles {
+			if (bundle.FetchStatus != "archived" && bundle.FetchStatus != "not_modified") ||
+				bundle.SHA256 == "" || bundle.ArchivePath == "" {
+				continue
+			}
+			current.BundleValidators = append(current.BundleValidators, BundleValidatorState{
+				URL: bundle.URL, ResponseURL: bundle.ResponseURL, ETag: bundle.ETag, LastModified: bundle.LastModified,
+				SHA256: bundle.SHA256, ArchivePath: bundle.ArchivePath,
+			})
+		}
 	}
 	return signals, current
 }
@@ -183,7 +217,7 @@ func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
 	}
 	assets := make([]assetDigestInput, 0, len(metadata.Bundles)+len(metadata.MiscAssets))
 	for _, bundle := range metadata.Bundles {
-		if bundle.FetchStatus != "archived" {
+		if bundle.FetchStatus != "archived" && bundle.FetchStatus != "not_modified" {
 			return "", false
 		}
 		if bundle.SourceMapStatus == "partial" || bundle.SourceMapStatus == "failed" {
