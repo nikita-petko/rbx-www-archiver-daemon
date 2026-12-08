@@ -46,6 +46,10 @@ func main() {
 		*flags.MaxAssetResponseBytes < 1 || *flags.MaxAssetRunBytes < 1 {
 		glog.Fatalf("Crawl limits must be greater than zero")
 	}
+	mode := archive.LayoutMode(*flags.ArchiveLayout)
+	if err := mode.Validate(); err != nil {
+		glog.Fatalf("Invalid archive layout: %v", err)
+	}
 	work := func(ctx context.Context) error {
 		pages, warning, err := crawler.SelectCrawlPages(ctx, pageRegistry, *flags.PageKeys, *flags.AccessProfiles, os.Getenv("ROBLOX_AUTH_COOKIE"))
 		if err != nil {
@@ -57,6 +61,7 @@ func main() {
 		return crawler.RunPagesWithOptions(ctx, pageRegistry, pages, *flags.ArchiveRoot, crawler.RunOptions{
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
+			LayoutMode:               mode,
 			Limits: crawler.CrawlLimits{
 				MaxAssetsPerRun:            *flags.MaxAssetsPerRun,
 				MaxBundleReferencesPerPage: *flags.MaxBundleReferencesPerPage,

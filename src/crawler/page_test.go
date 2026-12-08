@@ -177,6 +177,25 @@ func TestVerbosePageRunLogging(t *testing.T) {
 	}
 }
 
+func TestGitLayoutWithoutGitWarning(t *testing.T) {
+	command := exec.Command(os.Args[0], "-test.run=^TestGitLayoutWarningHelper$", "-logtostderr=true")
+	command.Env = append(os.Environ(), "ARCHIVER_GIT_LAYOUT_WARNING_TEST=1")
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("warning helper: %v: %s", err, output)
+	}
+	if !strings.Contains(string(output), "permanently overwrite") {
+		t.Fatalf("missing overwrite warning: %s", output)
+	}
+}
+
+func TestGitLayoutWarningHelper(t *testing.T) {
+	if os.Getenv("ARCHIVER_GIT_LAYOUT_WARNING_TEST") != "1" {
+		t.Skip("subprocess helper")
+	}
+	warnGitLayoutWithoutGit(RunOptions{LayoutMode: archive.LayoutGit})
+}
+
 func TestVerbosePageRunLoggingHelper(t *testing.T) {
 	if os.Getenv("ARCHIVER_VERBOSE_PAGE_TEST") != "1" {
 		t.Skip("subprocess helper")
@@ -214,7 +233,8 @@ func readSnapshotMetadata(t *testing.T, root string) (string, archive.PageMetada
 			if relErr != nil {
 				return relErr
 			}
-			if !strings.HasPrefix(filepath.ToSlash(relative), "pages/") {
+			relative = filepath.ToSlash(relative)
+			if !strings.HasPrefix(relative, "pages/") && !strings.HasPrefix(relative, "misc-pages/") {
 				return nil
 			}
 			metadataPath = path
@@ -254,7 +274,8 @@ func readSnapshotMetadataForCrawl(t *testing.T, root, crawlID string) archive.Pa
 		if relErr != nil {
 			return relErr
 		}
-		if !strings.HasPrefix(filepath.ToSlash(relative), "pages/") {
+		relative = filepath.ToSlash(relative)
+		if !strings.HasPrefix(relative, "pages/") && !strings.HasPrefix(relative, "misc-pages/") {
 			return nil
 		}
 		data, err := os.ReadFile(path)
@@ -308,7 +329,7 @@ func TestRunPageArchivesControlAndVariantIdentities(t *testing.T) {
 			}
 
 			snapshotPath, metadata := readSnapshotMetadata(t, archiveRoot)
-			if !strings.Contains(snapshotPath, filepath.Join("pages", page.Key, page.AccessProfile, test.observed)) {
+			if !strings.Contains(snapshotPath, filepath.Join("pages", test.observed, page.AccessProfile, page.Key)) {
 				t.Fatalf("snapshot path = %q; does not include observed identity", snapshotPath)
 			}
 			archivedHTML, err := os.ReadFile(filepath.Join(snapshotPath, "page.html"))
@@ -386,7 +407,7 @@ func TestRunPageCommitsCompleteArchiveWhenGitIntegrationEnabled(t *testing.T) {
 	if err != nil || state == nil {
 		t.Fatalf("committed page state = %#v, %v", state, err)
 	}
-	committedMetadata := gitTestOutput(t, archiveRoot, "show", "HEAD:pages/test-page/unauthenticated/Home/"+state.LastSuccessfulCrawlID+"/metadata.json")
+	committedMetadata := gitTestOutput(t, archiveRoot, "show", "HEAD:pages/Home/unauthenticated/test-page/"+state.LastSuccessfulCrawlID+"/metadata.json")
 	if !strings.Contains(string(committedMetadata), `"identity_classification": "control"`) {
 		t.Fatalf("committed page metadata = %s", committedMetadata)
 	}
@@ -426,6 +447,8 @@ func TestRunPageCurrentViewTracksUpdatesAndRollsBackFailures(t *testing.T) {
 		case "/app.js.map":
 			if current == 1 {
 				_, _ = w.Write([]byte(`{"version":3,"sources":["src/app.ts","src/removed.ts"],"sourcesContent":["first","removed"],"mappings":""}`))
+			} else if current == 4 {
+				_, _ = w.Write([]byte(`{"version":3,"sources":["src/app.ts"],"sourcesContent":["fourth"],"mappings":""}`))
 			} else {
 				_, _ = w.Write([]byte(`{"version":3,"sources":["src/app.ts"],"sourcesContent":["second"],"mappings":""}`))
 			}
@@ -436,38 +459,32 @@ func TestRunPageCurrentViewTracksUpdatesAndRollsBackFailures(t *testing.T) {
 	defer server.Close()
 	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
 	root := t.TempDir()
-	options := RunOptions{GitIntegrationEnabled: true}
+	options := RunOptions{GitIntegrationEnabled: true, LayoutMode: archive.LayoutGit}
 	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
-		t.Fatal(err)
-	}
-	firstState, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
-	if err != nil {
 		t.Fatal(err)
 	}
 	version.Store(2)
 	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
 		t.Fatal(err)
 	}
-	current := "current/test-page/unauthenticated/"
+	current := "pages/Home/unauthenticated/test-page/"
+	sourceRoot := "sources/current/"
 	for _, test := range []struct{ file, first, second string }{
-		{"sources/files/src/app.ts", "first", "second"},
+		{"files/src/app.ts", "first", "second"},
 	} {
-		old := gitTestOutput(t, root, "show", "HEAD~1:"+current+test.file)
-		now := gitTestOutput(t, root, "show", "HEAD:"+current+test.file)
+		old := gitTestOutput(t, root, "show", "HEAD~1:"+sourceRoot+test.file)
+		now := gitTestOutput(t, root, "show", "HEAD:"+sourceRoot+test.file)
 		if string(old) != test.first || string(now) != test.second {
 			t.Fatalf("%s history = %q, %q", test.file, old, now)
 		}
 	}
-	diff := string(gitTestOutput(t, root, "diff", "--name-status", "HEAD~1", "HEAD", "--", current))
+	diff := string(gitTestOutput(t, root, "diff", "--name-status", "HEAD~1", "HEAD"))
 	if !strings.Contains(diff, "M\t"+current+"page.html") ||
-		!strings.Contains(diff, "M\t"+current+"sources/files/src/app.ts") ||
-		!strings.Contains(diff, "D\t"+current+"sources/files/src/removed.ts") ||
-		!strings.Contains(diff, "M\t"+current+"bundles/") ||
+		!strings.Contains(diff, "M\t"+sourceRoot+"files/src/app.ts") ||
+		!strings.Contains(diff, "D\t"+sourceRoot+"files/src/removed.ts") ||
+		!strings.Contains(diff, "M\tbundles/") ||
 		!strings.Contains(diff, "/bundle.js") {
 		t.Fatalf("stable current diff = %s", diff)
-	}
-	if _, err := os.Stat(filepath.Join(root, "pages", page.Key, page.AccessProfile, "Home", firstState.LastSuccessfulCrawlID, "page.html")); err != nil {
-		t.Fatalf("first immutable snapshot missing: %v", err)
 	}
 	before, err := os.ReadFile(filepath.Join(root, current, "page.html"))
 	if err != nil {
@@ -492,6 +509,10 @@ func TestRunPageCurrentViewTracksUpdatesAndRollsBackFailures(t *testing.T) {
 	after, err = os.ReadFile(filepath.Join(root, current, "page.html"))
 	if err != nil || string(after) != string(before) {
 		t.Fatalf("current page changed after commit failure: %q, %v", after, err)
+	}
+	sourceAfter, err := os.ReadFile(filepath.Join(root, sourceRoot, "files", "src", "app.ts"))
+	if err != nil || string(sourceAfter) != "second" {
+		t.Fatalf("combined sources changed after commit failure: %q, %v", sourceAfter, err)
 	}
 	if err := os.Remove(hook); err != nil {
 		t.Fatal(err)
@@ -519,24 +540,187 @@ func TestRunPageCurrentViewWithoutGit(t *testing.T) {
 	defer server.Close()
 	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
 	root := t.TempDir()
-	if err := RunPage(context.Background(), site, page, root); err != nil {
-		t.Fatal(err)
-	}
-	first, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
-	if err != nil {
+	options := RunOptions{LayoutMode: archive.LayoutGit}
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
 		t.Fatal(err)
 	}
 	version.Store(2)
-	if err := RunPage(context.Background(), site, page, root); err != nil {
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
 		t.Fatal(err)
 	}
-	current, err := os.ReadFile(filepath.Join(root, "current", page.Key, page.AccessProfile, "page.html"))
+	current, err := os.ReadFile(filepath.Join(root, "pages", "Home", page.AccessProfile, page.Key, "page.html"))
 	if err != nil || !strings.Contains(string(current), "<body>2</body>") {
 		t.Fatalf("current HTML = %q, %v", current, err)
 	}
-	historical, err := os.ReadFile(filepath.Join(root, "pages", page.Key, page.AccessProfile, "Home", first.LastSuccessfulCrawlID, "page.html"))
-	if err != nil || !strings.Contains(string(historical), "<body>1</body>") {
-		t.Fatalf("historical HTML = %q, %v", historical, err)
+}
+
+func TestGitLayoutRemovesObsoletePageAndAssets(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+	var version atomic.Int32
+	version.Store(1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			if version.Load() == 1 {
+				_, _ = w.Write([]byte(`<html><head><script src="/app.js"></script></head><body><img src="/image.png"></body></html>`))
+			} else {
+				_, _ = w.Write([]byte(`<html><head><meta name="page-meta" data-internal-page-name="Home"></head></html>`))
+			}
+			return
+		}
+		_, _ = w.Write([]byte("content"))
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", true)
+	root := t.TempDir()
+	options := RunOptions{GitIntegrationEnabled: true, LayoutMode: archive.LayoutGit}
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+		t.Fatal(err)
+	}
+	version.Store(2)
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+		t.Fatal(err)
+	}
+	diff := string(gitTestOutput(t, root, "diff", "--name-status", "HEAD~1", "HEAD"))
+	for _, path := range []string{"misc-pages/test_page/unauthenticated/test-page/page.html", "misc-assets/test_page/unauthenticated/test-page/", "bundles/"} {
+		if !strings.Contains(diff, "D\t"+path) {
+			t.Errorf("missing deletion for %s in diff:\n%s", path, diff)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "pages", "Home", "unauthenticated", "test-page", "page.html")); err != nil {
+		t.Fatalf("new page missing: %v", err)
+	}
+}
+
+func TestGitLayoutReusesConditionalBundle(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><meta name="page-meta" data-internal-page-name="Home"><script src="/app.js"></script></head></html>`))
+			return
+		}
+		requests.Add(1)
+		w.Header().Set("ETag", `"version-1"`)
+		if r.Header.Get("If-None-Match") == `"version-1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write([]byte("window.saved = true;"))
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	root := t.TempDir()
+	options := RunOptions{LayoutMode: archive.LayoutGit}
+	for range 2 {
+		if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil || state == nil || len(state.BundleValidators) != 1 || requests.Load() != 2 {
+		t.Fatalf("conditional state=%#v requests=%d error=%v", state, requests.Load(), err)
+	}
+	content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(state.BundleValidators[0].ArchivePath)))
+	if err != nil || string(content) != "window.saved = true;" {
+		t.Fatalf("cached bundle content=%q error=%v", content, err)
+	}
+}
+
+func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+	for _, mode := range []archive.LayoutMode{archive.LayoutHistorical, archive.LayoutGit} {
+		t.Run(string(mode), func(t *testing.T) {
+			var version atomic.Int32
+			version.Store(1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/a", "/b":
+					w.Header().Set("Content-Type", "text/html")
+					_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="Shared"><script src="%s.js"></script></head></html>`, r.URL.Path)
+				case "/a.js", "/b.js":
+					_, _ = fmt.Fprintf(w, "//# sourceMappingURL=%s.map", r.URL.Path)
+				case "/a.js.map":
+					if version.Load() == 1 {
+						_, _ = w.Write([]byte(`{"version":3,"sources":["src/shared.ts","src/a.ts"],"sourcesContent":["shared","a"],"mappings":""}`))
+					} else {
+						_, _ = w.Write([]byte(`{"version":3,"sources":["src/shared.ts"],"sourcesContent":["changed"],"mappings":""}`))
+					}
+				case "/b.js.map":
+					_, _ = w.Write([]byte(`{"version":3,"sources":["src/shared.ts","src/b.ts"],"sourcesContent":["shared","b"],"mappings":""}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			u, _ := url.Parse(server.URL)
+			pages := []registry.Page{
+				{Key: "a", URL: server.URL + "/a", AccessProfile: registry.Unauthenticated},
+				{Key: "b", URL: server.URL + "/b", AccessProfile: registry.Unauthenticated},
+			}
+			site, err := registry.New(registry.Definition{AllowedPageDomains: []string{u.Hostname()}, AllowedAssetDomains: []string{u.Hostname()}, Pages: pages}, registry.PageNameMap{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			options := RunOptions{LayoutMode: mode, GitIntegrationEnabled: mode == archive.LayoutGit}
+			if err := RunPagesWithOptions(context.Background(), site, pages, root, options, 2); err != nil {
+				t.Fatal(err)
+			}
+			stateA, err := archive.ReadPageState(root, "a", registry.Unauthenticated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateB, err := archive.ReadPageState(root, "b", registry.Unauthenticated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version.Store(2)
+			if err := RunPageWithOptions(context.Background(), site, pages[0], root, options); err != nil {
+				t.Fatal(err)
+			}
+			state, err := archive.ReadPageState(root, "a", registry.Unauthenticated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			metadata := readSnapshotMetadataForCrawl(t, root, state.LastSuccessfulCrawlID)
+			index, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(metadata.SourceTreePath), "metadata.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entries []archive.RecoveredSourceMetadata
+			if err := json.Unmarshal(index, &entries); err != nil {
+				t.Fatal(err)
+			}
+			counts := make(map[string]int)
+			for _, entry := range entries {
+				counts[entry.SourcePath]++
+				if len(entry.Provenance) == 0 || entry.Provenance[0].RegistryKey == "" {
+					t.Errorf("missing page provenance: %#v", entry)
+				}
+			}
+			if counts["src/shared.ts"] != 2 || counts["src/b.ts"] != 1 || counts["src/a.ts"] != 0 {
+				t.Fatalf("combined source paths = %#v", counts)
+			}
+			if mode == archive.LayoutHistorical {
+				foundPrevious := false
+				for _, crawlID := range []string{stateA.LastSuccessfulCrawlID, stateB.LastSuccessfulCrawlID} {
+					base := filepath.Join(root, "sources", crawlID, "files", "src")
+					a, aErr := os.ReadFile(filepath.Join(base, "a.ts"))
+					b, bErr := os.ReadFile(filepath.Join(base, "b.ts"))
+					foundPrevious = foundPrevious || (aErr == nil && bErr == nil && string(a) == "a" && string(b) == "b")
+				}
+				if !foundPrevious {
+					t.Fatal("previous combined source tree was not preserved")
+				}
+			}
+		})
 	}
 }
 
@@ -817,7 +1001,7 @@ func TestRunPageArchivesMissingIdentityAsMisc(t *testing.T) {
 	}
 
 	snapshotPath, metadata := readSnapshotMetadata(t, archiveRoot)
-	if !strings.Contains(snapshotPath, filepath.Join("pages", page.Key, page.AccessProfile, archive.IdentityMisc)) {
+	if !strings.Contains(snapshotPath, filepath.Join("misc-pages", "test_page", page.AccessProfile, page.Key)) {
 		t.Fatalf("misc snapshot path = %q", snapshotPath)
 	}
 	if metadata.IdentityClassification != archive.IdentityMisc || metadata.ObservedInternalPageName != "" {

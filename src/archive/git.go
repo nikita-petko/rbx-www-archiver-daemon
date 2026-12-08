@@ -14,7 +14,7 @@ import (
 
 var gitRootLocks sync.Map
 
-func CheckCurrentPageClean(ctx context.Context, root, registryKey, accessProfile string) error {
+func CheckArchivePathsClean(ctx context.Context, root string, paths []string) error {
 	rootPath, err := filepath.Abs(root)
 	if err != nil {
 		return fmt.Errorf("resolve archive root: %w", err)
@@ -29,25 +29,34 @@ func CheckCurrentPageClean(ctx context.Context, root, registryKey, accessProfile
 	if err := ensureCleanGitIndex(ctx, rootPath); err != nil {
 		return err
 	}
-	current := filepath.ToSlash(filepath.Join("current", safeSegment(registryKey), safeSegment(accessProfile)))
-	if _, err := os.Lstat(filepath.Join(rootPath, filepath.FromSlash(current))); os.IsNotExist(err) {
-		tracked, err := runGit(ctx, rootPath, "ls-files", "--", current)
+	for _, path := range paths {
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(rootPath, path)
+		}
+		relative, err := filepath.Rel(rootPath, path)
+		if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("archive path is outside the archive root")
+		}
+		relative = filepath.ToSlash(relative)
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			tracked, err := runGit(ctx, rootPath, "ls-files", "--", relative)
+			if err != nil {
+				return fmt.Errorf("check tracked archive path: %w", err)
+			}
+			if len(bytes.TrimSpace(tracked)) != 0 {
+				return fmt.Errorf("archive path has uncommitted deletions; refusing to overwrite it")
+			}
+			continue
+		} else if err != nil {
+			return fmt.Errorf("check archive path: %w", err)
+		}
+		status, err := runGit(ctx, rootPath, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", relative)
 		if err != nil {
-			return fmt.Errorf("check tracked current archive: %w", err)
+			return fmt.Errorf("check archive worktree: %w", err)
 		}
-		if len(bytes.TrimSpace(tracked)) != 0 {
-			return fmt.Errorf("current archive has uncommitted deletions; refusing to overwrite it")
+		if len(bytes.TrimSpace(status)) != 0 {
+			return fmt.Errorf("archive path has uncommitted or ignored changes; refusing to overwrite it")
 		}
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("check current archive path: %w", err)
-	}
-	status, err := runGit(ctx, rootPath, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", current)
-	if err != nil {
-		return fmt.Errorf("check current archive worktree: %w", err)
-	}
-	if len(bytes.TrimSpace(status)) != 0 {
-		return fmt.Errorf("current archive has uncommitted or ignored changes; refusing to overwrite it")
 	}
 	return nil
 }
@@ -218,6 +227,13 @@ func relativeGitPaths(root string, paths []string) ([]string, error) {
 			return nil, fmt.Errorf("resolve archive artifact path: %w", err)
 		}
 		resolvedPath, err := filepath.EvalSymlinks(absolutePath)
+		if os.IsNotExist(err) {
+			parent, parentErr := filepath.EvalSymlinks(filepath.Dir(absolutePath))
+			if parentErr == nil {
+				resolvedPath = filepath.Join(parent, filepath.Base(absolutePath))
+				err = nil
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("resolve archive artifact %q: %w", path, err)
 		}

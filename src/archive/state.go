@@ -37,6 +37,7 @@ type PageState struct {
 	AssetSetSHA256           string                 `json:"asset_set_sha256,omitempty"`
 	AssetSetCrawlID          string                 `json:"asset_set_crawl_id,omitempty"`
 	BundleValidators         []BundleValidatorState `json:"bundle_validators,omitempty"`
+	LayoutMode               LayoutMode             `json:"layout_mode,omitempty"`
 }
 
 type BundleValidatorState struct {

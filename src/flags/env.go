@@ -12,6 +12,7 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("MAX_BUNDLE_REFERENCES_PER_PAGE", MaxBundleReferencesPerPage)
 	getEnvironmentVariableOrFlag("MAX_ASSET_RESPONSE_BYTES", MaxAssetResponseBytes)
 	getEnvironmentVariableOrFlag("MAX_ASSET_RUN_BYTES", MaxAssetRunBytes)
+	getEnvironmentVariableOrFlag("ARCHIVE_LAYOUT", ArchiveLayout)
 	getEnvironmentVariableOrFlag("ARCHIVE_ROOT", ArchiveRoot)
 	getEnvironmentVariableOrFlag("GIT_INTEGRATION_ENABLED", GitIntegrationEnabled)
 	getEnvironmentVariableOrFlag("GITHUB_INTEGRATION_ENABLED", GitHubIntegrationEnabled)

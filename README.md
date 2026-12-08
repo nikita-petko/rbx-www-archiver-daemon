@@ -114,9 +114,7 @@ go run -mod=vendor main.go \
 ```
 
 The checked-in configuration targets production (`www.roblox.com`) and maps
-concrete routes and profiles to their expected page identities. By default, the
-daemon crawls every enabled registry entry, including authenticated entries;
-those require an authorized account and `ROBLOX_AUTH_COOKIE`. Set both
+concrete routes and profiles to their expected page identities.
 `--page-keys` and `--access-profiles` (or `PAGE_KEYS` and
 `ACCESS_PROFILES`) accept comma-separated values. An empty page-key list
 selects all enabled pages matching the chosen profiles. Omitted profiles
@@ -148,18 +146,29 @@ Failed attempts are recorded as JSON under `failures/`; with a Git-managed
 archive, these records are kept in `.git/archiver-run-failures/`. They never
 advance the last-success state.
 
-Each successful page/profile run updates stable paths under
-`current/<page-key>/<access-profile>/`: `page.html`, `sources/files/`,
-`bundles/`, and optional `assets/`. Git commits include these paths, so Git
-diffs show updates and removed files. `metadata.json` and source metadata
-refer to the immutable crawl artifacts. Historical snapshots remain under
-`pages/`, `sources/`, `bundles/`, and `assets/`; existing archives are not
-migrated. Without Git, the current view shows the latest successful run and
-the immutable snapshots retain prior observations. Incomplete runs leave the
-current view unchanged. Conflicting source contents remain separate under
-`sources/conflicts/`; duplicate bundle names are disambiguated by URL hash.
-With Git enabled, uncommitted or ignored changes in the current view are not
-overwritten.
+`--archive-layout` / `ARCHIVE_LAYOUT` selects `historical` (default) or `git`.
+Historical layout keeps each crawl in a dated directory. Git layout uses stable
+paths and removes obsolete files, so commits show modifications and deletions.
+Git integration is independent of the layout; using Git layout without it
+emits a warning because later crawls can permanently overwrite files.
+
+Pages use `pages/<observed-name>/<profile>/<registry-key>/`; unidentified
+pages use `misc-pages/<snake-case-key>/<profile>/<registry-key>/`. The registry
+key prevents routes with the same identity from overwriting one another.
+Bundles use `bundles/<bundle-name>/<profile>/<registry-key>/<url-hash>/`, and
+optional misc assets use `misc-assets/<snake-case-key>/<profile>/<registry-key>/`.
+Historical mode appends the crawl ID to these paths. The combined source tree
+is `sources/<crawl-id>/` in historical mode and `sources/current/` in Git mode.
+It combines the latest successful contribution of every page/profile, retaining
+distinct conflicting contents and page provenance. Contributions are stored
+under `state/source-contributions/`; existing legacy snapshots can supply
+earlier contributions without being modified.
+
+Incomplete runs do not update successful state or the combined source tree;
+Git-layout incomplete artifacts are written under `failures/artifacts/`.
+Git integration refuses to overwrite uncommitted or ignored changes in paths
+it updates. Existing archives and the former `current/` view are not migrated
+or deleted.
 Recursive bundle discovery is limited to eight nested levels; deeper
 references are recorded as skipped rather than fetched. For example:
 

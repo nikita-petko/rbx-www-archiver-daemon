@@ -1,0 +1,372 @@
+package archive
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type layoutMove struct {
+	staged string
+	target string
+	backup string
+}
+
+type PreparedLayoutRun struct {
+	root      string
+	staging   string
+	mode      LayoutMode
+	moves     []layoutMove
+	checks    []string
+	published int
+	Metadata  PageMetadata
+	State     PageState
+}
+
+func PrepareLayoutRun(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool) (_ *PreparedLayoutRun, err error) {
+	if err := mode.Validate(); err != nil {
+		return nil, err
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return nil, err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	staging, err := os.MkdirTemp(root, ".layout-pending-")
+	if err != nil {
+		return nil, fmt.Errorf("stage archive layout: %w", err)
+	}
+	prepared := &PreparedLayoutRun{root: root, staging: staging, mode: mode}
+	prefix := ""
+	if !complete && mode == LayoutGit {
+		prefix = filepath.Join("failures", "artifacts", safeSegment(metadata.CrawlID))
+		prepared.mode = LayoutHistorical
+	}
+	defer func() {
+		if err != nil {
+			if cleanupErr := os.RemoveAll(staging); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove staged archive: %w", cleanupErr))
+			}
+		}
+	}()
+	bundles, err := WriteBundles(staging, metadata.RegistryKey, metadata.AccessProfile, metadata.CrawlID, metadata.Bundles)
+	if err != nil {
+		return nil, err
+	}
+	for i := range bundles {
+		bundle := &bundles[i]
+		if bundle.ArchivePath == "" {
+			continue
+		}
+		stagedDir := filepath.Dir(filepath.Join(staging, filepath.FromSlash(bundle.ArchivePath)))
+		targetDir := filepath.Join(prefix, layoutBundlePath(mode, metadata, *bundle))
+		bundle.ArchivePath = filepath.ToSlash(filepath.Join(targetDir, "bundle.js"))
+		for j := range bundle.SourceMaps {
+			sourceMap := &bundle.SourceMaps[j]
+			if sourceMap.ArchivePath == "" {
+				continue
+			}
+			oldPath := filepath.Join(staging, filepath.FromSlash(sourceMap.ArchivePath))
+			filename := filepath.Base(oldPath)
+			if mode == LayoutGit {
+				digest := sha256.Sum256([]byte(sourceMap.URL))
+				filename = hex.EncodeToString(digest[:8]) + ".map"
+				if err := os.Rename(oldPath, filepath.Join(stagedDir, "source-maps", filename)); err != nil {
+					return nil, fmt.Errorf("stage source map: %w", err)
+				}
+			}
+			sourceMap.ArchivePath = filepath.ToSlash(filepath.Join(targetDir, "source-maps", filename))
+		}
+		if err := overwriteJSON(filepath.Join(stagedDir, "metadata.json"), bundle); err != nil {
+			return nil, err
+		}
+		prepared.add(stagedDir, targetDir)
+	}
+	metadata.Bundles = bundles
+
+	if complete {
+		combined, err := combinedSources(root, metadata, sources)
+		if err != nil {
+			return nil, err
+		}
+		sourcePath := layoutSourcesPath(mode, metadata.CrawlID)
+		stagedSources, err := writeSourcesAt(staging, sourcePath, combined)
+		if err != nil {
+			return nil, err
+		}
+		prepared.add(stagedSources, sourcePath)
+		metadata.SourceTreePath = filepath.ToSlash(sourcePath)
+
+		for i := range sources {
+			sources[i].RegistryKey = metadata.RegistryKey
+			sources[i].AccessProfile = metadata.AccessProfile
+		}
+		contributionPath, err := filepath.Rel(root, sourceContributionPath(root, metadata.RegistryKey, metadata.AccessProfile))
+		if err != nil {
+			return nil, err
+		}
+		data, err := json.Marshal(sourceContribution{
+			CrawlID: metadata.CrawlID, RegistryKey: metadata.RegistryKey,
+			AccessProfile: metadata.AccessProfile, Sources: sources,
+		})
+		if err != nil {
+			return nil, err
+		}
+		stagedContribution := filepath.Join(staging, contributionPath)
+		if err := writeSyncedFile(stagedContribution, data); err != nil {
+			return nil, fmt.Errorf("stage source contribution: %w", err)
+		}
+		prepared.add(stagedContribution, contributionPath)
+	} else if len(sources) > 0 {
+		for i := range sources {
+			sources[i].RegistryKey = metadata.RegistryKey
+			sources[i].AccessProfile = metadata.AccessProfile
+		}
+		sourcePath := filepath.Join("failures", "artifacts", safeSegment(metadata.CrawlID), "sources")
+		stagedSources, err := writeSourcesAt(staging, sourcePath, sources)
+		if err != nil {
+			return nil, err
+		}
+		prepared.add(stagedSources, sourcePath)
+		metadata.SourceTreePath = filepath.ToSlash(sourcePath)
+	}
+
+	signals, state := ComparePage(previous, metadata, rawHTML)
+	metadata.ChangeSignals = signals
+	stagedPage, err := WritePage(staging, metadata, rawHTML, metadata.MiscAssets...)
+	if err != nil {
+		return nil, err
+	}
+	pageData, err := os.ReadFile(filepath.Join(stagedPage, "metadata.json"))
+	if err != nil {
+		return nil, err
+	}
+	var persisted PageMetadata
+	if err := json.Unmarshal(pageData, &persisted); err != nil {
+		return nil, err
+	}
+	assetPath := filepath.Join(prefix, layoutMiscAssetsPath(mode, metadata))
+	var stagedAssetDir string
+	for i := range persisted.MiscAssets {
+		asset := &persisted.MiscAssets[i]
+		if asset.ArchivePath == "" {
+			continue
+		}
+		stagedAssetDir = filepath.Dir(filepath.Join(staging, filepath.FromSlash(asset.ArchivePath)))
+		asset.ArchivePath = filepath.ToSlash(filepath.Join(assetPath, filepath.Base(asset.ArchivePath)))
+	}
+	if stagedAssetDir != "" {
+		prepared.add(stagedAssetDir, assetPath)
+	}
+	if err := overwriteJSON(filepath.Join(stagedPage, "metadata.json"), persisted); err != nil {
+		return nil, err
+	}
+	prepared.add(stagedPage, filepath.Join(prefix, layoutPagePath(mode, metadata)))
+	prepared.Metadata = persisted
+	state.LayoutMode = mode
+	prepared.State = state
+	if complete && mode == LayoutGit && previous != nil && previous.LayoutMode == LayoutGit {
+		if err := prepared.removeObsolete(*previous, metadata); err != nil {
+			return nil, err
+		}
+	}
+	return prepared, nil
+}
+
+func overwriteJSON(path string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(append(data, '\n')); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+func (run *PreparedLayoutRun) add(staged, relativeTarget string) {
+	run.moves = append(run.moves, layoutMove{staged: staged, target: filepath.Join(run.root, relativeTarget)})
+}
+
+func (run *PreparedLayoutRun) removeObsolete(previous PageState, metadata PageMetadata) error {
+	newTargets := make(map[string]bool, len(run.moves))
+	for _, move := range run.moves {
+		newTargets[move.target] = true
+	}
+	oldMetadata := PageMetadata{
+		RegistryKey: previous.RegistryKey, AccessProfile: previous.AccessProfile,
+		IdentityClassification: previous.IdentityClassification, ObservedInternalPageName: previous.ObservedInternalPageName,
+	}
+	var paths []string
+	oldPage := layoutPagePath(LayoutGit, oldMetadata)
+	if oldPage != layoutPagePath(LayoutGit, metadata) {
+		paths = append(paths, oldPage)
+	}
+	if previous.IdentityClassification == IdentityMisc {
+		paths = append(paths, layoutMiscAssetsPath(LayoutGit, oldMetadata))
+	}
+	for _, validator := range previous.BundleValidators {
+		parts := strings.Split(validator.ArchivePath, "/")
+		digest := sha256.Sum256([]byte(validator.URL))
+		if len(parts) == 6 && parts[0] == "bundles" && parts[2] == safeSegment(previous.AccessProfile) &&
+			parts[3] == safeSegment(previous.RegistryKey) && parts[4] == hex.EncodeToString(digest[:8]) && parts[5] == "bundle.js" {
+			paths = append(paths, filepath.Join(parts[:5]...))
+		}
+	}
+	for _, path := range paths {
+		target := filepath.Join(run.root, path)
+		if newTargets[target] {
+			continue
+		}
+		run.checks = append(run.checks, target)
+		if _, err := os.Lstat(target); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		newTargets[target] = true
+		run.moves = append(run.moves, layoutMove{target: target})
+	}
+	return nil
+}
+
+func (run *PreparedLayoutRun) Paths() []string {
+	paths := make([]string, len(run.moves))
+	for i, move := range run.moves {
+		paths[i] = move.target
+	}
+	return paths
+}
+
+func (run *PreparedLayoutRun) CheckPaths() []string {
+	return append(run.Paths(), run.checks...)
+}
+
+func (run *PreparedLayoutRun) Publish() error {
+	for i := range run.moves {
+		move := &run.moves[i]
+		if err := createLayoutParents(run.root, filepath.Dir(move.target)); err != nil {
+			return err
+		}
+		if info, err := os.Lstat(move.target); err == nil {
+			if !info.IsDir() && !info.Mode().IsRegular() {
+				return fmt.Errorf("archive target %q is not a regular file or directory", move.target)
+			}
+			if move.staged != "" {
+				stagedInfo, err := os.Lstat(move.staged)
+				if err != nil {
+					return err
+				}
+				if info.IsDir() != stagedInfo.IsDir() {
+					return fmt.Errorf("archive target %q has an incompatible type", move.target)
+				}
+			}
+			if run.mode == LayoutHistorical && move.target != sourceContributionPath(run.root, run.Metadata.RegistryKey, run.Metadata.AccessProfile) {
+				return fmt.Errorf("historical archive already exists at %q", move.target)
+			}
+			backup, err := os.MkdirTemp(filepath.Dir(move.target), ".layout-previous-")
+			if err != nil {
+				return err
+			}
+			if err := os.Remove(backup); err != nil {
+				return err
+			}
+			if err := os.Rename(move.target, backup); err != nil {
+				return err
+			}
+			move.backup = backup
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if move.staged == "" {
+			run.published++
+			continue
+		}
+		if err := os.Rename(move.staged, move.target); err != nil {
+			if move.backup != "" {
+				if restoreErr := os.Rename(move.backup, move.target); restoreErr != nil {
+					return errors.Join(err, fmt.Errorf("restore previous archive: %w", restoreErr))
+				}
+				move.backup = ""
+			}
+			return err
+		}
+		run.published++
+	}
+	return nil
+}
+
+func createLayoutParents(root, parent string) error {
+	relative, err := filepath.Rel(root, parent)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("archive target is outside archive root")
+	}
+	current := root
+	for _, segment := range strings.Split(relative, string(filepath.Separator)) {
+		if segment == "." {
+			continue
+		}
+		current = filepath.Join(current, segment)
+		info, err := os.Lstat(current)
+		if os.IsNotExist(err) {
+			if err := os.Mkdir(current, 0755); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		} else if !info.IsDir() {
+			return fmt.Errorf("archive parent %q is not a directory", current)
+		}
+	}
+	return nil
+}
+
+func (run *PreparedLayoutRun) Finish(success bool) error {
+	var errs []error
+	for i := run.published - 1; i >= 0; i-- {
+		move := &run.moves[i]
+		if success {
+			if move.backup != "" {
+				if err := os.RemoveAll(move.backup); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		} else {
+			if move.staged != "" {
+				if err := os.RemoveAll(move.target); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+			}
+			if move.backup != "" {
+				if err := os.Rename(move.backup, move.target); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
+	if err := os.RemoveAll(run.staging); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}

@@ -45,7 +45,10 @@ var (
 	// MaxAssetRunBytes bounds asset response bytes per page run.
 	MaxAssetRunBytes = flag.Int64("max-asset-run-bytes", 50<<20, "Maximum total asset response bytes per page run. (environment variable: MAX_ASSET_RUN_BYTES)")
 
-	// ArchiveRoot is the directory where immutable page snapshots are written.
+	// ArchiveLayout selects historical or stable Git-oriented filesystem paths.
+	ArchiveLayout = flag.String("archive-layout", "historical", "Archive layout: historical or git. (environment variable: ARCHIVE_LAYOUT)")
+
+	// ArchiveRoot is the directory where page artifacts are written.
 	ArchiveRoot = flag.String("archive-root", "archive", "Path to the archive root. (environment variable: ARCHIVE_ROOT)")
 
 	// GitIntegrationEnabled initializes and commits completed archive runs to a local Git repository.
@@ -103,6 +106,7 @@ const FlagsUsageString string = `
 	[--max-asset-concurrency[=4]]
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]
+	[--archive-layout[=historical]]
 	[--github-integration-enabled[=false]] [--github-remote-url[=]] [--github-username[=]] [--github-ssh-key-path[=]]
 	[--cache-path[=]] [--clear-cache[=false]]
 	[--url[=]] [--asset-prefix-override[=]] [--build-id-override[=]] [--fetch-mode[=pages]]

@@ -13,17 +13,21 @@ import (
 )
 
 type RecoveredSource struct {
-	Path         string
-	Content      string
-	SourceMapURL string
-	BundleURL    string
-	BundleName   string
+	Path          string
+	Content       string
+	SourceMapURL  string
+	BundleURL     string
+	BundleName    string
+	RegistryKey   string
+	AccessProfile string
 }
 
 type SourceProvenance struct {
-	SourceMapURL string `json:"source_map_url"`
-	BundleURL    string `json:"bundle_url"`
-	BundleName   string `json:"bundle_name"`
+	SourceMapURL  string `json:"source_map_url"`
+	BundleURL     string `json:"bundle_url"`
+	BundleName    string `json:"bundle_name"`
+	RegistryKey   string `json:"registry_key,omitempty"`
+	AccessProfile string `json:"access_profile,omitempty"`
 }
 
 type RecoveredSourceMetadata struct {
@@ -50,7 +54,10 @@ func WriteSources(root, registryKey, accessProfile, crawlID string, sources []Re
 	if strings.TrimSpace(root) == "" || registryKey == "" || accessProfile == "" || crawlID == "" {
 		return "", fmt.Errorf("archive root, registry key, access profile, and crawl ID are required")
 	}
+	return writeSourcesAt(root, filepath.Join("sources", safeSegment(registryKey), safeSegment(accessProfile), safeSegment(crawlID)), sources)
+}
 
+func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource) (string, error) {
 	groups := make(map[string]map[string]*recoveredSourceGroup)
 	for _, source := range sources {
 		canonicalPath := canonicalSourcePath(source.Path)
@@ -73,9 +80,11 @@ func WriteSources(root, registryKey, accessProfile, crawlID string, sources []Re
 		}
 		group.originalPaths[source.Path] = struct{}{}
 		group.provenance[SourceProvenance{
-			SourceMapURL: source.SourceMapURL,
-			BundleURL:    source.BundleURL,
-			BundleName:   source.BundleName,
+			SourceMapURL:  source.SourceMapURL,
+			BundleURL:     source.BundleURL,
+			BundleName:    source.BundleName,
+			RegistryKey:   source.RegistryKey,
+			AccessProfile: source.AccessProfile,
 		}] = struct{}{}
 	}
 
@@ -83,8 +92,8 @@ func WriteSources(root, registryKey, accessProfile, crawlID string, sources []Re
 	if err != nil {
 		return "", fmt.Errorf("resolve archive root: %w", err)
 	}
-	parent := filepath.Join(rootPath, "sources", safeSegment(registryKey), safeSegment(accessProfile))
-	target := filepath.Join(parent, safeSegment(crawlID))
+	target := filepath.Join(rootPath, relativeTarget)
+	parent := filepath.Dir(target)
 	if err := os.MkdirAll(parent, 0755); err != nil {
 		return "", fmt.Errorf("create recovered-source directory: %w", err)
 	}
@@ -104,7 +113,7 @@ func WriteSources(root, registryKey, accessProfile, crawlID string, sources []Re
 		paths = append(paths, sourcePath)
 	}
 	sort.Strings(paths)
-	var metadata []RecoveredSourceMetadata
+	metadata := make([]RecoveredSourceMetadata, 0)
 	for _, sourcePath := range paths {
 		versions := groups[sourcePath]
 		digests := make([]string, 0, len(versions))
@@ -122,13 +131,7 @@ func WriteSources(root, registryKey, accessProfile, crawlID string, sources []Re
 					digest+".source",
 				)
 			}
-			group.archivePath = filepath.ToSlash(filepath.Join(
-				"sources",
-				safeSegment(registryKey),
-				safeSegment(accessProfile),
-				safeSegment(crawlID),
-				relativePath,
-			))
+			group.archivePath = filepath.ToSlash(filepath.Join(relativeTarget, relativePath))
 			if err := writeSyncedFile(filepath.Join(staging, relativePath), group.content); err != nil {
 				return "", fmt.Errorf("write recovered source %q: %w", sourcePath, err)
 			}
@@ -188,7 +191,13 @@ func recoveredSourceMetadata(group *recoveredSourceGroup) RecoveredSourceMetadat
 		if provenance[left].BundleURL != provenance[right].BundleURL {
 			return provenance[left].BundleURL < provenance[right].BundleURL
 		}
-		return provenance[left].BundleName < provenance[right].BundleName
+		if provenance[left].BundleName != provenance[right].BundleName {
+			return provenance[left].BundleName < provenance[right].BundleName
+		}
+		if provenance[left].RegistryKey != provenance[right].RegistryKey {
+			return provenance[left].RegistryKey < provenance[right].RegistryKey
+		}
+		return provenance[left].AccessProfile < provenance[right].AccessProfile
 	})
 	return RecoveredSourceMetadata{
 		SourcePath:    group.path,
