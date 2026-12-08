@@ -804,12 +804,12 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 					_, _ = fmt.Fprintf(w, "//# sourceMappingURL=%s.map", r.URL.Path)
 				case "/a.js.map":
 					if version.Load() == 1 {
-						_, _ = w.Write([]byte(`{"version":3,"sources":["src/shared.ts","src/a.ts"],"sourcesContent":["shared","a"],"mappings":""}`))
+						_, _ = w.Write([]byte(`{"version":3,"sources":["webpack:///./src/shared.ts","src/a.ts"],"sourcesContent":["shared","a"],"mappings":""}`))
 					} else {
-						_, _ = w.Write([]byte(`{"version":3,"sources":["src/shared.ts"],"sourcesContent":["changed"],"mappings":""}`))
+						_, _ = w.Write([]byte(`{"version":3,"sources":["webpack:///./src/shared.ts"],"sourcesContent":["changed"],"mappings":""}`))
 					}
 				case "/b.js.map":
-					_, _ = w.Write([]byte(`{"version":3,"sources":["src/shared.ts","src/b.ts"],"sourcesContent":["shared","b"],"mappings":""}`))
+					_, _ = w.Write([]byte(`{"version":3,"sources":["webpack:///../../src/shared.ts","src/b.ts"],"sourcesContent":["shared","b"],"mappings":""}`))
 				default:
 					http.NotFound(w, r)
 				}

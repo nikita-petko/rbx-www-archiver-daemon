@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -50,6 +51,85 @@ func TestWriteSourcesDeduplicatesIdenticalContentAndRetainsConflicts(t *testing.
 		if string(content) != "same" && string(content) != "different" {
 			t.Errorf("unexpected archived content %q", content)
 		}
+	}
+}
+
+func TestCanonicalSourcePathNormalizesWebpackPaths(t *testing.T) {
+	for _, test := range []struct {
+		input, want string
+	}{
+		{"webpack:///./src/app.ts", "src/app.ts"},
+		{"webpack:///../../src/app.ts", "src/app.ts"},
+		{"Webpack:///src/app.ts", "src/app.ts"},
+		{"src/app.ts", "src/app.ts"},
+		{"webpack://my-project/./src/app.ts", "my-project/src/app.ts"},
+		{"webpack:///./node_modules/.pnpm/@scope+package@1.2.3/node_modules/@scope/package/index.js", "node_modules/.pnpm/@scope+package@1.2.3/node_modules/@scope/package/index.js"},
+		{"webpack:///../../../node_modules/@scope/pkg/index.js", "node_modules/@scope/pkg/index.js"},
+	} {
+		if got := canonicalSourcePath(test.input); got != test.want {
+			t.Errorf("canonicalSourcePath(%q) = %q; want %q", test.input, got, test.want)
+		}
+	}
+	if got := canonicalSourcePath("webpack:///./.git/config"); strings.HasPrefix(got, ".git/") {
+		t.Errorf("source path could create a Git repository: %q", got)
+	}
+}
+
+func TestWebpackSourceVariantsDeduplicateAndRetainConflicts(t *testing.T) {
+	sources := []RecoveredSource{
+		{Path: "webpack:///./node_modules/@scope/pkg/file.js", Content: "same", SourceMapURL: "one"},
+		{Path: "webpack:///../node_modules/@scope/pkg/file.js", Content: "same", SourceMapURL: "two"},
+		{Path: "node_modules/@scope/pkg/file.js", Content: "different", SourceMapURL: "three"},
+	}
+	for _, mode := range []SourceLayoutMode{SourceLayoutDefault, SourceLayoutSourcesOnly} {
+		t.Run(string(mode), func(t *testing.T) {
+			root := t.TempDir()
+			tree, err := writeSourcesAt(root, "sources/current", sources, mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == SourceLayoutDefault {
+				data, err := os.ReadFile(filepath.Join(tree, "metadata.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var metadata []RecoveredSourceMetadata
+				if err := json.Unmarshal(data, &metadata); err != nil {
+					t.Fatal(err)
+				}
+				if len(metadata) != 2 {
+					t.Fatalf("source versions = %#v", metadata)
+				}
+				deduplicated := false
+				for _, entry := range metadata {
+					if entry.SourcePath != "node_modules/@scope/pkg/file.js" {
+						t.Errorf("unexpected canonical path: %#v", entry)
+					}
+					if len(entry.OriginalPaths) == 2 && len(entry.Provenance) == 2 {
+						deduplicated = true
+					}
+				}
+				if !deduplicated {
+					t.Fatalf("identical paths did not retain both origins: %#v", metadata)
+				}
+				return
+			}
+			matches, err := filepath.Glob(filepath.Join(tree, "node_modules", "@scope", "pkg", "file*.js"))
+			if err != nil || len(matches) != 2 {
+				t.Fatalf("source versions = %v, %v", matches, err)
+			}
+			contents := make(map[string]bool)
+			for _, name := range matches {
+				data, err := os.ReadFile(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				contents[string(data)] = true
+			}
+			if !contents["same"] || !contents["different"] {
+				t.Fatalf("source contents = %v", contents)
+			}
+		})
 	}
 }
 

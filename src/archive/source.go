@@ -212,7 +212,11 @@ func sourceConflictPath(sourcePath, digest string, reserved, directories map[str
 }
 
 func canonicalSourcePath(sourcePath string) string {
-	normalized := path.Clean(strings.ReplaceAll(sourcePath, "\\", "/"))
+	normalized := strings.ReplaceAll(sourcePath, "\\", "/")
+	if len(normalized) >= len("webpack://") && strings.EqualFold(normalized[:len("webpack://")], "webpack://") {
+		normalized = normalized[len("webpack://"):]
+	}
+	normalized = path.Clean(normalized)
 	if normalized == "." || normalized == "/" {
 		digest := sha256.Sum256([]byte(sourcePath))
 		return "unnamed-" + hex.EncodeToString(digest[:8])
@@ -223,13 +227,33 @@ func canonicalSourcePath(sourcePath string) string {
 		if segment == "" || segment == "." || segment == ".." {
 			continue
 		}
-		segments = append(segments, safeSegment(segment))
+		segments = append(segments, safeSourceSegment(segment))
 	}
 	if len(segments) == 0 {
 		digest := sha256.Sum256([]byte(sourcePath))
 		return "unnamed-" + hex.EncodeToString(digest[:8])
 	}
 	return filepath.ToSlash(filepath.Join(segments...))
+}
+
+func safeSourceSegment(segment string) string {
+	if len(segment) <= 180 && !strings.HasSuffix(segment, ".") &&
+		!strings.HasPrefix(strings.ToLower(segment), ".git") {
+		safe := true
+		for _, character := range segment {
+			if (character < 'a' || character > 'z') &&
+				(character < 'A' || character > 'Z') &&
+				(character < '0' || character > '9') &&
+				!strings.ContainsRune("._-@+=$", character) {
+				safe = false
+				break
+			}
+		}
+		if safe {
+			return segment
+		}
+	}
+	return safeSegment(segment)
 }
 
 func recoveredSourceMetadata(group *recoveredSourceGroup) RecoveredSourceMetadata {

@@ -175,6 +175,11 @@ It combines the latest successful contribution of every page/profile, retaining
 distinct conflicting contents and page provenance. Contributions are stored
 under `state/source-contributions/`; existing legacy snapshots can supply
 earlier contributions without being modified.
+Webpack source paths are normalized before grouping: the `webpack://` prefix
+and relative path markers are removed, while a named webpack namespace is
+preserved. Common package names such as `.pnpm` and `@scope` remain intact;
+unsafe path segments are sanitized. The next successful crawl rebuilds the
+combined tree from saved contributions using this normalization.
 
 `--source-layout` / `SOURCE_LAYOUT` selects the combined source-tree format
 independently of the archive layout. `default` retains the `files/`,
