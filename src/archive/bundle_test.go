@@ -8,6 +8,24 @@ import (
 	"testing"
 )
 
+func TestLayoutBundlePathOmitsHashInGitMode(t *testing.T) {
+	metadata := PageMetadata{
+		RegistryKey: "home", AccessProfile: "unauthenticated", CrawlID: "run-1",
+	}
+	bundle := BundleMetadata{BundleName: "AppBundle", URL: "https://www.roblox.com/app.js"}
+	gitPath := layoutBundlePath(LayoutGit, metadata, bundle)
+	if gitPath != filepath.Join("bundles", "AppBundle", "unauthenticated", "home") {
+		t.Fatalf("Git bundle path = %q", gitPath)
+	}
+	historicalPath := layoutBundlePath(LayoutHistorical, metadata, bundle)
+	if !strings.Contains(historicalPath, "AppBundle") || filepath.Base(historicalPath) != "run-1" {
+		t.Fatalf("historical bundle path = %q", historicalPath)
+	}
+	if historicalPath == gitPath {
+		t.Fatalf("historical bundle path unexpectedly matches Git path: %q", historicalPath)
+	}
+}
+
 func TestWriteBundlesArchivesImmutableVersionWithFallbackName(t *testing.T) {
 	root := t.TempDir()
 	const (

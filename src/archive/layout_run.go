@@ -255,9 +255,11 @@ func (run *PreparedLayoutRun) removeObsolete(previous PageState, metadata PageMe
 	}
 	for _, validator := range previous.BundleValidators {
 		parts := strings.Split(validator.ArchivePath, "/")
-		digest := sha256.Sum256([]byte(validator.URL))
-		if len(parts) == 6 && parts[0] == "bundles" && parts[2] == safeSegment(previous.AccessProfile) &&
-			parts[3] == safeSegment(previous.RegistryKey) && parts[4] == hex.EncodeToString(digest[:8]) && parts[5] == "bundle.js" {
+		if len(parts) == 5 && parts[0] == "bundles" && parts[2] == safeSegment(previous.AccessProfile) &&
+			parts[3] == safeSegment(previous.RegistryKey) && parts[4] == "bundle.js" {
+			paths = append(paths, filepath.Join(parts[:4]...))
+		} else if len(parts) == 6 && parts[0] == "bundles" && parts[2] == safeSegment(previous.AccessProfile) &&
+			parts[3] == safeSegment(previous.RegistryKey) && parts[5] == "bundle.js" {
 			paths = append(paths, filepath.Join(parts[:5]...))
 		}
 	}

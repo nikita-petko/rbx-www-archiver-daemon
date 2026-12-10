@@ -44,10 +44,10 @@ func layoutMiscAssetsPath(mode LayoutMode, metadata PageMetadata) string {
 }
 
 func layoutBundlePath(mode LayoutMode, metadata PageMetadata, bundle BundleMetadata) string {
-	digest := sha256.Sum256([]byte(bundle.URL))
-	path := filepath.Join("bundles", safeSegment(bundle.BundleName), safeSegment(metadata.AccessProfile), safeSegment(metadata.RegistryKey), hex.EncodeToString(digest[:8]))
+	path := filepath.Join("bundles", safeSegment(bundle.BundleName), safeSegment(metadata.AccessProfile), safeSegment(metadata.RegistryKey))
 	if mode == LayoutHistorical {
-		path = filepath.Join(path, safeSegment(metadata.CrawlID))
+		digest := sha256.Sum256([]byte(bundle.URL))
+		path = filepath.Join(path, hex.EncodeToString(digest[:8]), safeSegment(metadata.CrawlID))
 	}
 	return path
 }

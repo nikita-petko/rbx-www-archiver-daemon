@@ -205,9 +205,10 @@ preserved as updates.
 Pages use `pages/<observed-name>/<profile>/<registry-key>/`; unidentified
 pages use `misc-pages/<snake-case-key>/<profile>/<registry-key>/`. The registry
 key prevents routes with the same identity from overwriting one another.
-Bundles use `bundles/<bundle-name>/<profile>/<registry-key>/<url-hash>/`, and
+Bundles use `bundles/<bundle-name>/<profile>/<registry-key>/`, and
 optional misc assets use `misc-assets/<snake-case-key>/<profile>/<registry-key>/`.
-Historical mode appends the crawl ID to these paths. The combined source tree
+Historical mode inserts a `<url-hash>/` and appends the crawl ID to bundle paths.
+The combined source tree
 is `sources/<crawl-id>/` in historical mode and `sources/current/` in Git mode.
 It combines the latest successful contribution of every page/profile, retaining
 distinct conflicting contents and page provenance. Contributions are stored
