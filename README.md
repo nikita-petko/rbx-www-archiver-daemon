@@ -164,6 +164,8 @@ The timing summary reports sums of per-page wall times for page reads, capture,
 publication-lock waits, preparation, Git checks, source comparison, publication,
 commit/state updates, sync, and cleanup. These phases can include CPU, network,
 and filesystem work; overlapping pages can make totals exceed batch elapsed time.
+Multi-page runs serialize publication only after capture; network and asset
+capture remain concurrent across workers.
 Domain allowlists accept exact hosts, `*.example.com` (any subdomain, but not
 the apex), or `*` (any host). The production asset allowlist uses `*`, allowing
 HTTP(S) assets and redirects to any host, including private or local addresses;

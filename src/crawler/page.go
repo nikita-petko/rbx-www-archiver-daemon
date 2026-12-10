@@ -40,6 +40,11 @@ type RunOptions struct {
 	SourceLayout             archive.SourceLayoutMode
 	StartedAt                time.Time
 	Progress                 bool
+	Batch                    *batchPublication
+}
+
+type batchPublication struct {
+	mu sync.Mutex
 }
 
 type CrawlLimits struct {
@@ -106,6 +111,7 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	if len(pages) == 0 {
 		return fmt.Errorf("at least one enabled page is required")
 	}
+	options.Batch = &batchPublication{}
 	if options.Progress {
 		sharedAssets.progress = startCrawlProgress(len(pages), sharedAssets)
 		defer sharedAssets.progress.close()
@@ -422,24 +428,40 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	if err := os.MkdirAll(archiveRoot, 0755); err != nil {
 		return fmt.Errorf("create archive root: %w", err)
 	}
-	if sharedAssets.progress != nil {
-		work.stage.Store(3)
-		sharedAssets.progress.waiting.Add(1)
+	if options.Batch != nil {
+		if sharedAssets.progress != nil {
+			work.stage.Store(3)
+			sharedAssets.progress.waiting.Add(1)
+		}
+		stopWait := measureDuration(&stats.publicationWaitTime)
+		options.Batch.mu.Lock()
+		stopWait()
+		if sharedAssets.progress != nil {
+			sharedAssets.progress.waiting.Add(-1)
+			sharedAssets.progress.publishing.Add(1)
+			defer sharedAssets.progress.publishing.Add(-1)
+		}
+		defer options.Batch.mu.Unlock()
+	} else {
+		if sharedAssets.progress != nil {
+			work.stage.Store(3)
+			sharedAssets.progress.waiting.Add(1)
+		}
+		stopWait := measureDuration(&stats.publicationWaitTime)
+		publicationUnlock, err := lockArchiveGitRun(archiveRoot)
+		stopWait()
+		if sharedAssets.progress != nil {
+			sharedAssets.progress.waiting.Add(-1)
+		}
+		if err != nil {
+			return fmt.Errorf("lock archive publication: %w", err)
+		}
+		if sharedAssets.progress != nil {
+			sharedAssets.progress.publishing.Add(1)
+			defer sharedAssets.progress.publishing.Add(-1)
+		}
+		defer publicationUnlock()
 	}
-	stopWait := measureDuration(&stats.publicationWaitTime)
-	publicationUnlock, err := lockArchiveGitRun(archiveRoot)
-	stopWait()
-	if sharedAssets.progress != nil {
-		sharedAssets.progress.waiting.Add(-1)
-	}
-	if err != nil {
-		return fmt.Errorf("lock archive publication: %w", err)
-	}
-	if sharedAssets.progress != nil {
-		sharedAssets.progress.publishing.Add(1)
-		defer sharedAssets.progress.publishing.Add(-1)
-	}
-	defer publicationUnlock()
 	stopPrepare := measureDuration(&stats.prepareTime)
 	prepared, err := archive.PrepareLayoutRunWithSourceLayout(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete, options.SourceLayout)
 	stopPrepare()
