@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +53,10 @@ type SourceMapMetadata struct {
 }
 
 func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []BundleMetadata) ([]BundleMetadata, error) {
+	return writeBundles(root, registryKey, accessProfile, crawlID, bundles, nil)
+}
+
+func writeBundles(root, registryKey, accessProfile, crawlID string, bundles []BundleMetadata, reusePath func(BundleMetadata, *SourceMapMetadata) string) ([]BundleMetadata, error) {
 	results := make([]BundleMetadata, len(bundles))
 	copy(results, bundles)
 	if len(results) == 0 {
@@ -133,7 +138,12 @@ func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 			continue
 		}
 		metadataPath := filepath.Join(staging, "metadata.json")
-		if err := writeStagedFile(filepath.Join(staging, "bundle.js"), bundle.Content); err != nil {
+		bundlePath := filepath.Join(staging, "bundle.js")
+		existingBundle := ""
+		if reusePath != nil {
+			existingBundle = reusePath(*bundle, nil)
+		}
+		if err := writeStagedFileReusing(bundlePath, bundle.Content, existingBundle, bundle.SHA256); err != nil {
 			_ = os.RemoveAll(staging)
 			markBundleArchiveFailure(bundle, err)
 			writeErrors = append(writeErrors, fmt.Errorf("write bundle content: %w", err))
@@ -160,7 +170,11 @@ func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 				"source-maps",
 				mapFile,
 			))
-			if err := writeStagedFile(filepath.Join(staging, "source-maps", mapFile), sourceMap.Content); err != nil {
+			existingMap := ""
+			if reusePath != nil {
+				existingMap = reusePath(*bundle, sourceMap)
+			}
+			if err := writeStagedFileReusing(filepath.Join(staging, "source-maps", mapFile), sourceMap.Content, existingMap, sourceMap.SHA256); err != nil {
 				sourceMap.FetchStatus = "archive_failed"
 				sourceMap.Error = err.Error()
 				sourceMap.ArchivePath = ""
@@ -189,6 +203,51 @@ func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 		}
 	}
 	return results, errors.Join(writeErrors...)
+}
+
+func writeStagedFileReusing(path string, content []byte, existingPath, expectedSHA256 string) error {
+	if existingPath != "" {
+		matches, err := fileMatchesSHA256(existingPath, int64(len(content)), expectedSHA256)
+		if err != nil {
+			return fmt.Errorf("check reusable archive file: %w", err)
+		}
+		if matches {
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				return err
+			}
+			if err := os.Link(existingPath, path); err == nil {
+				return nil
+			}
+		}
+	}
+	return writeStagedFile(path, content)
+}
+
+func fileMatchesSHA256(path string, size int64, expectedSHA256 string) (bool, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != size || info.Mode().Perm() != 0644 {
+		return false, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	digest := sha256.New()
+	_, copyErr := io.Copy(digest, file)
+	closeErr := file.Close()
+	if copyErr != nil {
+		return false, copyErr
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	return hex.EncodeToString(digest.Sum(nil)) == expectedSHA256, nil
 }
 
 func markBundleArchiveFailure(bundle *BundleMetadata, err error) {

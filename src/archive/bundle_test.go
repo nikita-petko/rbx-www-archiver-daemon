@@ -1,6 +1,8 @@
 package archive
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -79,6 +81,101 @@ func TestPrepareLayoutRunCanOmitRegistryKeyFromPaths(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("prepared paths = %#v; want suffix %q", prepared.Paths(), wantSuffix)
+	}
+}
+
+func TestWriteStagedFileReusesMatchingArchiveFile(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target", "bundle.js")
+	staged := filepath.Join(root, "staged", "bundle.js")
+	content := []byte("window.shared = true;")
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(content)
+	if err := writeStagedFileReusing(staged, content, target, hex.EncodeToString(digest[:])); err != nil {
+		t.Fatal(err)
+	}
+	targetInfo, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedInfo, err := os.Stat(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(targetInfo, stagedInfo) {
+		t.Fatal("matching staged file was copied instead of reusing the existing file")
+	}
+
+	changed := []byte("window.shared = false;")
+	changedDigest := sha256.Sum256(changed)
+	nextStage := filepath.Join(root, "staged-next", "bundle.js")
+	if err := writeStagedFileReusing(nextStage, changed, target, hex.EncodeToString(changedDigest[:])); err != nil {
+		t.Fatal(err)
+	}
+	nextInfo, err := os.Stat(nextStage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(targetInfo, nextInfo) {
+		t.Fatal("changed staged file reused the old archive file")
+	}
+	got, err := os.ReadFile(nextStage)
+	if err != nil || string(got) != string(changed) {
+		t.Fatalf("changed staged content = %q, %v", got, err)
+	}
+}
+
+func TestWriteBundlesCanReuseExistingBundleAndSourceMapFiles(t *testing.T) {
+	root := t.TempDir()
+	bundlePath := filepath.Join(root, "existing", "bundle.js")
+	mapPath := filepath.Join(root, "existing", "source.map")
+	bundleContent := []byte("window.shared = true;")
+	mapContent := []byte(`{"version":3,"sources":[],"mappings":""}`)
+	for path, content := range map[string][]byte{bundlePath: bundleContent, mapPath: mapContent} {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, content, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundles, err := writeBundles(root, "page", "unauthenticated", "run", []BundleMetadata{{
+		BundleName: "AppBundle", URL: "https://example.test/app.js", FetchStatus: "archived",
+		Content: bundleContent, SourceMaps: []SourceMapMetadata{{
+			URL: "https://example.test/app.js.map", FetchStatus: "archived", Content: mapContent,
+		}},
+	}}, func(_ BundleMetadata, sourceMap *SourceMapMetadata) string {
+		if sourceMap == nil {
+			return bundlePath
+		}
+		return mapPath
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []struct {
+		staged   string
+		existing string
+	}{
+		{filepath.Join(root, filepath.FromSlash(bundles[0].ArchivePath)), bundlePath},
+		{filepath.Join(root, filepath.FromSlash(bundles[0].SourceMaps[0].ArchivePath)), mapPath},
+	} {
+		stagedInfo, err := os.Stat(path.staged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		existingInfo, err := os.Stat(path.existing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(stagedInfo, existingInfo) {
+			t.Fatalf("staged file %q did not reuse %q", path.staged, path.existing)
+		}
 	}
 }
 

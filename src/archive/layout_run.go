@@ -79,7 +79,18 @@ func PrepareLayoutRunWithPathOptions(root string, mode LayoutMode, metadata Page
 			}
 		}
 	}()
-	bundles, err := WriteBundles(staging, metadata.RegistryKey, metadata.AccessProfile, metadata.CrawlID, metadata.Bundles)
+	var reuseBundlePath func(BundleMetadata, *SourceMapMetadata) string
+	if complete && mode == LayoutGit {
+		reuseBundlePath = func(bundle BundleMetadata, sourceMap *SourceMapMetadata) string {
+			path := filepath.Join(root, layoutBundlePath(mode, metadata, bundle, omitRegistryKey), "bundle.js")
+			if sourceMap != nil {
+				digest := sha256.Sum256([]byte(sourceMap.URL))
+				path = filepath.Join(root, layoutBundlePath(mode, metadata, bundle, omitRegistryKey), "source-maps", hex.EncodeToString(digest[:8])+".map")
+			}
+			return path
+		}
+	}
+	bundles, err := writeBundles(staging, metadata.RegistryKey, metadata.AccessProfile, metadata.CrawlID, metadata.Bundles, reuseBundlePath)
 	if err != nil {
 		return nil, err
 	}
