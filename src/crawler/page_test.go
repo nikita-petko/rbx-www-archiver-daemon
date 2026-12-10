@@ -2,7 +2,9 @@ package crawler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -244,6 +246,36 @@ func TestCrawlSummaryLogging(t *testing.T) {
 				t.Errorf("progress escaped into redirected logs: %q", logs)
 			}
 		})
+	}
+}
+
+func TestSharedBundleContentCacheReadsArchiveOnce(t *testing.T) {
+	root := t.TempDir()
+	bundlePath := filepath.Join(root, "bundles", "app", "page", "run", "bundle.js")
+	content := []byte("window.cached = true;")
+	if err := os.MkdirAll(filepath.Dir(bundlePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundlePath, content, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(content)
+	state := archive.BundleValidatorState{
+		SHA256:      hex.EncodeToString(sum[:]),
+		ArchivePath: "bundles/app/page/run/bundle.js",
+	}
+	shared := newSharedAssetFetches()
+	for i := 0; i < 10; i++ {
+		got, err := shared.readBundle(root, state, int64(len(content)+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(content) {
+			t.Fatalf("cached bundle = %q", got)
+		}
+	}
+	if shared.bundleBytes != int64(len(content)) {
+		t.Fatalf("cached bundle bytes = %d; want %d", shared.bundleBytes, len(content))
 	}
 }
 

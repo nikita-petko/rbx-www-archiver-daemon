@@ -1041,7 +1041,13 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		}
 		fetchStatus := resource.Status
 		if resource.Status == "not_modified" {
-			content, readErr := readPreviousBundleContent(archiveRoot, validator, budget.limits.MaxAssetResponseBytes)
+			var content []byte
+			var readErr error
+			if budget.shared != nil {
+				content, readErr = budget.shared.readBundle(archiveRoot, validator, budget.limits.MaxAssetResponseBytes)
+			} else {
+				content, readErr = readPreviousBundleContent(archiveRoot, validator, budget.limits.MaxAssetResponseBytes)
+			}
 			validatorMismatch := hasValidator && validator.ResponseURL != "" && resource.ResponseURL != validator.ResponseURL
 			if validator.ETag != "" && resource.ETag != "" && !weakETagsMatch(validator.ETag, resource.ETag) {
 				validatorMismatch = true

@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"net/http"
 	"sync"
+
+	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/archive"
 )
 
 type assetFlightKey struct {
@@ -24,21 +26,25 @@ type assetFlight struct {
 }
 
 type sharedAssetFetches struct {
-	mu        sync.Mutex
-	inflight  map[assetFlightKey]*assetFlight
-	cached    map[assetFlightKey]assetFlightResult
-	bytes     int64
-	fetches   int
-	readBytes int64
-	cacheHits int
-	joined    int
-	progress  *crawlProgress
+	mu           sync.Mutex
+	inflight     map[assetFlightKey]*assetFlight
+	cached       map[assetFlightKey]assetFlightResult
+	bytes        int64
+	fetches      int
+	readBytes    int64
+	cacheHits    int
+	joined       int
+	progress     *crawlProgress
+	bundleMu     sync.Mutex
+	bundleCached map[string][]byte
+	bundleBytes  int64
 }
 
 func newSharedAssetFetches() *sharedAssetFetches {
 	return &sharedAssetFetches{
-		inflight: make(map[assetFlightKey]*assetFlight),
-		cached:   make(map[assetFlightKey]assetFlightResult),
+		inflight:     make(map[assetFlightKey]*assetFlight),
+		cached:       make(map[assetFlightKey]assetFlightResult),
+		bundleCached: make(map[string][]byte),
 	}
 }
 
@@ -49,6 +55,7 @@ func (shared *sharedAssetFetches) fetch(ctx context.Context, key assetFlightKey,
 		shared.mu.Unlock()
 		return cached
 	}
+
 	if flight, ok := shared.inflight[key]; ok {
 		shared.joined++
 		shared.mu.Unlock()
@@ -77,6 +84,28 @@ func (shared *sharedAssetFetches) fetch(ctx context.Context, key assetFlightKey,
 	close(flight.done)
 	shared.mu.Unlock()
 	return result
+}
+
+func (shared *sharedAssetFetches) readBundle(root string, state archive.BundleValidatorState, responseLimit int64) ([]byte, error) {
+	key := state.ArchivePath
+	shared.bundleMu.Lock()
+	if content, ok := shared.bundleCached[key]; ok {
+		shared.bundleMu.Unlock()
+		return append([]byte(nil), content...), nil
+	}
+	shared.bundleMu.Unlock()
+
+	content, err := readPreviousBundleContent(root, state, responseLimit)
+	if err != nil {
+		return nil, err
+	}
+	shared.bundleMu.Lock()
+	if len(shared.bundleCached) < 1024 && int64(len(content)) <= maxAssetRunBytes-shared.bundleBytes {
+		shared.bundleCached[key] = append([]byte(nil), content...)
+		shared.bundleBytes += int64(len(content))
+	}
+	shared.bundleMu.Unlock()
+	return content, nil
 }
 
 func sharedAssetKey(assetURL, profile, origin string, headers http.Header, responseLimit int64) assetFlightKey {
