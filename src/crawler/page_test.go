@@ -44,6 +44,15 @@ func testPageDefinitions(pages []registry.Page) []registry.PageDefinition {
 	return definitions
 }
 
+func findBundleByURL(bundles []archive.BundleMetadata, targetURL string) (archive.BundleMetadata, bool) {
+	for _, bundle := range bundles {
+		if bundle.URL == targetURL {
+			return bundle, true
+		}
+	}
+	return archive.BundleMetadata{}, false
+}
+
 func testRegistry(t *testing.T, pageURL, profile, expectedName string, archiveMiscAssets bool) (*registry.Registry, registry.Page) {
 	t.Helper()
 	parsed, err := url.Parse(pageURL)
@@ -2375,14 +2384,16 @@ func TestRunPageFetchesAndArchivesOnlyAllowlistedBundles(t *testing.T) {
 		t.Fatal("disallowed bundle host received a request")
 	default:
 	}
-	if metadata.Bundles[0].FetchStatus != "archived" || metadata.Bundles[0].ArchivePath == "" {
-		t.Fatalf("allowed bundle result = %#v", metadata.Bundles[0])
+	allowedBundle, ok := findBundleByURL(metadata.Bundles, server.URL+"/app.js")
+	if !ok || allowedBundle.FetchStatus != "archived" || allowedBundle.ArchivePath == "" {
+		t.Fatalf("allowed bundle result = %#v, found=%t", allowedBundle, ok)
 	}
-	if _, err := os.Stat(filepath.Join(archiveRoot, filepath.FromSlash(metadata.Bundles[0].ArchivePath))); err != nil {
+	if _, err := os.Stat(filepath.Join(archiveRoot, filepath.FromSlash(allowedBundle.ArchivePath))); err != nil {
 		t.Fatalf("archived bundle is missing: %v", err)
 	}
-	if metadata.Bundles[1].FetchStatus != "excluded" {
-		t.Fatalf("offsite bundle result = %#v; want excluded", metadata.Bundles[1])
+	offsiteBundle, ok := findBundleByURL(metadata.Bundles, offsiteURL)
+	if !ok || offsiteBundle.FetchStatus != "excluded" {
+		t.Fatalf("offsite bundle result = %#v; want excluded", offsiteBundle)
 	}
 	state, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
 	if err != nil || state == nil {
@@ -2892,8 +2903,9 @@ func TestRunPageStillFailsWhenActualNestedBundleIsDenied(t *testing.T) {
 		t.Fatal("a denied nested bundle should make the run incomplete")
 	}
 	_, metadata := readSnapshotMetadata(t, root)
-	if len(metadata.Bundles) != 2 || metadata.Bundles[1].FetchStatus != "failed" ||
-		metadata.Bundles[1].ResponseStatus != http.StatusForbidden {
+	deniedBundle, ok := findBundleByURL(metadata.Bundles, server.URL+"/denied.js")
+	if len(metadata.Bundles) != 2 || !ok || deniedBundle.FetchStatus != "failed" ||
+		deniedBundle.ResponseStatus != http.StatusForbidden {
 		t.Fatalf("denied nested bundle metadata = %#v", metadata.Bundles)
 	}
 	state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
@@ -3018,9 +3030,16 @@ func TestRunPageBoundsRecursiveBundleDepth(t *testing.T) {
 	if len(metadata.Bundles) != maxBundleRecursionDepth+2 {
 		t.Fatalf("bundle observations = %d; want %d including the depth-limited reference", len(metadata.Bundles), maxBundleRecursionDepth+2)
 	}
-	lastBundle := metadata.Bundles[len(metadata.Bundles)-1]
-	if lastBundle.FetchStatus != "skipped" || !strings.Contains(lastBundle.FetchError, "maximum recursive bundle depth") {
-		t.Fatalf("depth-limited bundle metadata = %#v", lastBundle)
+	var depthLimitedBundle *archive.BundleMetadata
+	for index := range metadata.Bundles {
+		if metadata.Bundles[index].FetchStatus == "skipped" &&
+			strings.Contains(metadata.Bundles[index].FetchError, "maximum recursive bundle depth") {
+			depthLimitedBundle = &metadata.Bundles[index]
+			break
+		}
+	}
+	if depthLimitedBundle == nil {
+		t.Fatalf("depth-limited bundle metadata = %#v", metadata.Bundles)
 	}
 	if got := bundleRequests.Load(); got != maxBundleRecursionDepth+1 {
 		t.Fatalf("bundle requests = %d; want %d", got, maxBundleRecursionDepth+1)
