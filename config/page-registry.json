@@ -88,6 +88,33 @@
       ]
     },
     {
+      "key": "giftcards-us",
+      "url": "/giftcards-us",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ],
+      "note": "Next.js site; source maps use the configured skip host"
+    },
+    {
+      "key": "supported-browsers",
+      "url": "/supported-browsers",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ],
+      "note": "Next.js site with no internal page name tag"
+    },
+    {
+      "key": "request-error",
+      "url": "/request-error",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ],
+      "note": "Empty internal page name"
+    },
+    {
       "key": "support",
       "url": "/support",
       "profiles": [

@@ -289,7 +289,10 @@ badge, and keyword-search routes for both profiles. The ID-based profile route
 uses `/users/<id>/profile`; optional SEO names are omitted and redirects are
 followed. It also includes bundle, developer-product, game-pass, and private-server
 examples. Pages with empty or absent internal names are archived as misc pages;
-bundle discovery still runs. The gift-card landing page uses private source maps.
+bundle discovery still runs. `/giftcards-us` uses the `giftCardsLanding` name;
+its private source maps are skipped by the configured source-map host policy.
+`/supported-browsers` has no internal page name tag, and `/request-error` has
+an empty internal page name.
 A specific `/charts/{chartName}` is not configured; the parameterless
 `/charts` and authenticated own-user routes
 `/users/profile`, `/users/friends`, and `/users/inventory` are already

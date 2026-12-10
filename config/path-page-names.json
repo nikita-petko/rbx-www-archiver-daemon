@@ -72,6 +72,14 @@
       ]
     },
     {
+      "url": "/giftcards-us",
+      "expected_control_page_name": "giftCardsLanding",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
       "url": "/support",
       "expected_control_page_name": "Support",
       "profiles": [
