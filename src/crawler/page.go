@@ -37,6 +37,7 @@ type RunOptions struct {
 	GitHubConfig             archive.GitHubConfig
 	Limits                   CrawlLimits
 	LayoutMode               archive.LayoutMode
+	OmitRegistryKeyFromPaths bool
 	SourceLayout             archive.SourceLayoutMode
 	StartedAt                time.Time
 	Progress                 bool
@@ -559,7 +560,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		defer publicationUnlock()
 	}
 	stopPrepare := measureDuration(&stats.prepareTime)
-	prepared, err := archive.PrepareLayoutRunWithSourceLayout(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete, options.SourceLayout)
+	prepared, err := archive.PrepareLayoutRunWithPathOptions(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete, options.SourceLayout, options.OmitRegistryKeyFromPaths)
 	stopPrepare()
 	if err != nil {
 		return fmt.Errorf("prepare page archive: %w", err)

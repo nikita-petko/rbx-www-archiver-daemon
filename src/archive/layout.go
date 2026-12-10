@@ -22,12 +22,15 @@ func (mode LayoutMode) Validate() error {
 	return nil
 }
 
-func layoutPagePath(mode LayoutMode, metadata PageMetadata) string {
+func layoutPagePath(mode LayoutMode, metadata PageMetadata, omitRegistryKey bool) string {
 	var path string
 	if metadata.IdentityClassification == IdentityMisc {
-		path = filepath.Join("misc-pages", snakeCaseKey(metadata.RegistryKey), safeSegment(metadata.AccessProfile), safeSegment(metadata.RegistryKey))
+		path = filepath.Join("misc-pages", snakeCaseKey(metadata.RegistryKey), safeSegment(metadata.AccessProfile))
 	} else {
-		path = filepath.Join("pages", safeSegment(metadata.ObservedInternalPageName), safeSegment(metadata.AccessProfile), safeSegment(metadata.RegistryKey))
+		path = filepath.Join("pages", safeSegment(metadata.ObservedInternalPageName), safeSegment(metadata.AccessProfile))
+	}
+	if !omitRegistryKey {
+		path = filepath.Join(path, safeSegment(metadata.RegistryKey))
 	}
 	if mode == LayoutHistorical {
 		path = filepath.Join(path, safeSegment(metadata.CrawlID))
@@ -35,16 +38,22 @@ func layoutPagePath(mode LayoutMode, metadata PageMetadata) string {
 	return path
 }
 
-func layoutMiscAssetsPath(mode LayoutMode, metadata PageMetadata) string {
-	path := filepath.Join("misc-assets", snakeCaseKey(metadata.RegistryKey), safeSegment(metadata.AccessProfile), safeSegment(metadata.RegistryKey))
+func layoutMiscAssetsPath(mode LayoutMode, metadata PageMetadata, omitRegistryKey bool) string {
+	path := filepath.Join("misc-assets", snakeCaseKey(metadata.RegistryKey), safeSegment(metadata.AccessProfile))
+	if !omitRegistryKey {
+		path = filepath.Join(path, safeSegment(metadata.RegistryKey))
+	}
 	if mode == LayoutHistorical {
 		path = filepath.Join(path, safeSegment(metadata.CrawlID))
 	}
 	return path
 }
 
-func layoutBundlePath(mode LayoutMode, metadata PageMetadata, bundle BundleMetadata) string {
-	path := filepath.Join("bundles", safeSegment(bundle.BundleName), safeSegment(metadata.AccessProfile), safeSegment(metadata.RegistryKey))
+func layoutBundlePath(mode LayoutMode, metadata PageMetadata, bundle BundleMetadata, omitRegistryKey bool) string {
+	path := filepath.Join("bundles", safeSegment(bundle.BundleName), safeSegment(metadata.AccessProfile))
+	if !omitRegistryKey {
+		path = filepath.Join(path, safeSegment(metadata.RegistryKey))
+	}
 	if mode == LayoutHistorical {
 		digest := sha256.Sum256([]byte(bundle.URL))
 		path = filepath.Join(path, hex.EncodeToString(digest[:8]), safeSegment(metadata.CrawlID))

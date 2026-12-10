@@ -48,6 +48,9 @@ var (
 	// ArchiveLayout selects historical or stable Git-oriented filesystem paths.
 	ArchiveLayout = flag.String("archive-layout", "historical", "Archive layout: historical or git. (environment variable: ARCHIVE_LAYOUT)")
 
+	// OmitRegistryKeyFromPaths omits the registry key path segment from page, bundle, and misc asset paths.
+	OmitRegistryKeyFromPaths = flag.Bool("omit-registry-key-from-paths", false, "Omit the registry key from archive paths. (environment variable: OMIT_REGISTRY_KEY_FROM_PATHS)")
+
 	// SourceLayout selects the combined source tree format.
 	SourceLayout = flag.String("source-layout", "default", "Source layout: default or sources-only. (environment variable: SOURCE_LAYOUT)")
 
@@ -110,6 +113,7 @@ const FlagsUsageString string = `
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]
 	[--archive-layout[=historical]]
+	[--omit-registry-key-from-paths[=false]]
 	[--source-layout[=default]]
 	[--github-integration-enabled[=false]] [--github-remote-url[=]] [--github-username[=]] [--github-ssh-key-path[=]]
 	[--cache-path[=]] [--clear-cache[=false]]

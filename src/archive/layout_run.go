@@ -36,6 +36,10 @@ func PrepareLayoutRun(root string, mode LayoutMode, metadata PageMetadata, rawHT
 }
 
 func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool, sourceMode SourceLayoutMode) (_ *PreparedLayoutRun, err error) {
+	return PrepareLayoutRunWithPathOptions(root, mode, metadata, rawHTML, sources, previous, complete, sourceMode, false)
+}
+
+func PrepareLayoutRunWithPathOptions(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool, sourceMode SourceLayoutMode, omitRegistryKey bool) (_ *PreparedLayoutRun, err error) {
 	if err := mode.Validate(); err != nil {
 		return nil, err
 	}
@@ -85,7 +89,7 @@ func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata Pag
 			continue
 		}
 		stagedDir := filepath.Dir(filepath.Join(staging, filepath.FromSlash(bundle.ArchivePath)))
-		targetDir := filepath.Join(prefix, layoutBundlePath(mode, metadata, *bundle))
+		targetDir := filepath.Join(prefix, layoutBundlePath(mode, metadata, *bundle, omitRegistryKey))
 		bundle.ArchivePath = filepath.ToSlash(filepath.Join(targetDir, "bundle.js"))
 		for j := range bundle.SourceMaps {
 			sourceMap := &bundle.SourceMaps[j]
@@ -187,7 +191,7 @@ func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata Pag
 	if err := json.Unmarshal(pageData, &persisted); err != nil {
 		return nil, err
 	}
-	assetPath := filepath.Join(prefix, layoutMiscAssetsPath(mode, metadata))
+	assetPath := filepath.Join(prefix, layoutMiscAssetsPath(mode, metadata, omitRegistryKey))
 	var stagedAssetDir string
 	for i := range persisted.MiscAssets {
 		asset := &persisted.MiscAssets[i]
@@ -203,9 +207,10 @@ func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata Pag
 	if err := overwriteJSON(filepath.Join(stagedPage, "metadata.json"), persisted); err != nil {
 		return nil, err
 	}
-	prepared.add(stagedPage, filepath.Join(prefix, layoutPagePath(mode, metadata)))
+	prepared.add(stagedPage, filepath.Join(prefix, layoutPagePath(mode, metadata, omitRegistryKey)))
 	prepared.Metadata = persisted
 	state.LayoutMode = mode
+	state.OmitRegistryKeyFromPaths = omitRegistryKey
 	state.SourceLayout = sourceMode
 	prepared.State = state
 	if complete && mode == LayoutGit && previous != nil && previous.LayoutMode == LayoutGit {
@@ -246,19 +251,25 @@ func (run *PreparedLayoutRun) removeObsolete(previous PageState, metadata PageMe
 		IdentityClassification: previous.IdentityClassification, ObservedInternalPageName: previous.ObservedInternalPageName,
 	}
 	var paths []string
-	oldPage := layoutPagePath(LayoutGit, oldMetadata)
-	if oldPage != layoutPagePath(LayoutGit, metadata) {
+	oldPage := layoutPagePath(LayoutGit, oldMetadata, previous.OmitRegistryKeyFromPaths)
+	if oldPage != layoutPagePath(LayoutGit, metadata, run.State.OmitRegistryKeyFromPaths) {
 		paths = append(paths, oldPage)
 	}
 	if previous.IdentityClassification == IdentityMisc {
-		paths = append(paths, layoutMiscAssetsPath(LayoutGit, oldMetadata))
+		oldAssets := layoutMiscAssetsPath(LayoutGit, oldMetadata, previous.OmitRegistryKeyFromPaths)
+		paths = append(paths, oldAssets)
 	}
 	for _, validator := range previous.BundleValidators {
 		parts := strings.Split(validator.ArchivePath, "/")
-		if len(parts) == 5 && parts[0] == "bundles" && parts[2] == safeSegment(previous.AccessProfile) &&
+		if previous.OmitRegistryKeyFromPaths && len(parts) == 4 &&
+			parts[0] == "bundles" && parts[2] == safeSegment(previous.AccessProfile) && parts[3] == "bundle.js" {
+			paths = append(paths, filepath.Join(parts[:3]...))
+		} else if !previous.OmitRegistryKeyFromPaths && len(parts) == 5 &&
+			parts[0] == "bundles" && parts[2] == safeSegment(previous.AccessProfile) &&
 			parts[3] == safeSegment(previous.RegistryKey) && parts[4] == "bundle.js" {
 			paths = append(paths, filepath.Join(parts[:4]...))
-		} else if len(parts) == 6 && parts[0] == "bundles" && parts[2] == safeSegment(previous.AccessProfile) &&
+		} else if !previous.OmitRegistryKeyFromPaths && len(parts) == 6 &&
+			parts[0] == "bundles" && parts[2] == safeSegment(previous.AccessProfile) &&
 			parts[3] == safeSegment(previous.RegistryKey) && parts[5] == "bundle.js" {
 			paths = append(paths, filepath.Join(parts[:5]...))
 		}

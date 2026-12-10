@@ -208,6 +208,10 @@ key prevents routes with the same identity from overwriting one another.
 Bundles use `bundles/<bundle-name>/<profile>/<registry-key>/`, and
 optional misc assets use `misc-assets/<snake-case-key>/<profile>/<registry-key>/`.
 Historical mode inserts a `<url-hash>/` and appends the crawl ID to bundle paths.
+`--omit-registry-key-from-paths` / `OMIT_REGISTRY_KEY_FROM_PATHS=true` removes
+the registry-key segment from page, bundle, and misc asset paths. This can make
+same-identity routes or same-name bundles share paths. In Git layout, the next
+successful complete crawl removes the superseded paths.
 The combined source tree
 is `sources/<crawl-id>/` in historical mode and `sources/current/` in Git mode.
 It combines the latest successful contribution of every page/profile, retaining

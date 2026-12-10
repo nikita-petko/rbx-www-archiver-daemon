@@ -71,6 +71,7 @@ func main() {
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
 			LayoutMode:               mode,
+			OmitRegistryKeyFromPaths: *flags.OmitRegistryKeyFromPaths,
 			SourceLayout:             sourceMode,
 			Limits: crawler.CrawlLimits{
 				MaxAssetsPerRun:            *flags.MaxAssetsPerRun,

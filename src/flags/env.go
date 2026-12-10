@@ -13,6 +13,7 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("MAX_ASSET_RESPONSE_BYTES", MaxAssetResponseBytes)
 	getEnvironmentVariableOrFlag("MAX_ASSET_RUN_BYTES", MaxAssetRunBytes)
 	getEnvironmentVariableOrFlag("ARCHIVE_LAYOUT", ArchiveLayout)
+	getEnvironmentVariableOrFlag("OMIT_REGISTRY_KEY_FROM_PATHS", OmitRegistryKeyFromPaths)
 	getEnvironmentVariableOrFlag("SOURCE_LAYOUT", SourceLayout)
 	getEnvironmentVariableOrFlag("ARCHIVE_ROOT", ArchiveRoot)
 	getEnvironmentVariableOrFlag("GIT_INTEGRATION_ENABLED", GitIntegrationEnabled)

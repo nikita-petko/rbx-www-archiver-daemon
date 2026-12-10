@@ -13,16 +13,72 @@ func TestLayoutBundlePathOmitsHashInGitMode(t *testing.T) {
 		RegistryKey: "home", AccessProfile: "unauthenticated", CrawlID: "run-1",
 	}
 	bundle := BundleMetadata{BundleName: "AppBundle", URL: "https://www.roblox.com/app.js"}
-	gitPath := layoutBundlePath(LayoutGit, metadata, bundle)
+	gitPath := layoutBundlePath(LayoutGit, metadata, bundle, false)
 	if gitPath != filepath.Join("bundles", "AppBundle", "unauthenticated", "home") {
 		t.Fatalf("Git bundle path = %q", gitPath)
 	}
-	historicalPath := layoutBundlePath(LayoutHistorical, metadata, bundle)
+	omittedPath := layoutBundlePath(LayoutGit, metadata, bundle, true)
+	if omittedPath != filepath.Join("bundles", "AppBundle", "unauthenticated") {
+		t.Fatalf("Git bundle path without registry key = %q", omittedPath)
+	}
+	historicalPath := layoutBundlePath(LayoutHistorical, metadata, bundle, false)
 	if !strings.Contains(historicalPath, "AppBundle") || filepath.Base(historicalPath) != "run-1" {
 		t.Fatalf("historical bundle path = %q", historicalPath)
 	}
 	if historicalPath == gitPath {
 		t.Fatalf("historical bundle path unexpectedly matches Git path: %q", historicalPath)
+	}
+	historicalOmittedPath := layoutBundlePath(LayoutHistorical, metadata, bundle, true)
+	historicalParts := strings.Split(historicalPath, string(filepath.Separator))
+	omittedHistoricalParts := strings.Split(historicalOmittedPath, string(filepath.Separator))
+	if len(historicalParts) != 6 || len(omittedHistoricalParts) != 5 ||
+		strings.Join(omittedHistoricalParts, string(filepath.Separator)) !=
+			filepath.Join("bundles", "AppBundle", "unauthenticated", historicalParts[4], "run-1") {
+		t.Fatalf("historical bundle path without registry key = %q", historicalOmittedPath)
+	}
+}
+
+func TestLayoutPageAndMiscAssetPathsCanOmitRegistryKey(t *testing.T) {
+	metadata := PageMetadata{
+		RegistryKey: "home", AccessProfile: "unauthenticated", CrawlID: "run-1",
+		IdentityClassification: IdentityControl, ObservedInternalPageName: "Home",
+	}
+	if got, want := layoutPagePath(LayoutGit, metadata, true), filepath.Join("pages", "Home", "unauthenticated"); got != want {
+		t.Fatalf("page path without registry key = %q; want %q", got, want)
+	}
+	if got, want := layoutMiscAssetsPath(LayoutGit, metadata, true), filepath.Join("misc-assets", "home", "unauthenticated"); got != want {
+		t.Fatalf("misc asset path without registry key = %q; want %q", got, want)
+	}
+}
+
+func TestPrepareLayoutRunCanOmitRegistryKeyFromPaths(t *testing.T) {
+	root := t.TempDir()
+	metadata := PageMetadata{
+		CrawlID: "run-1", RegistryKey: "home", AccessProfile: "unauthenticated",
+		IdentityClassification: IdentityControl, ObservedInternalPageName: "Home",
+	}
+	prepared, err := PrepareLayoutRunWithPathOptions(root, LayoutGit, metadata, []byte("<html></html>"), nil, nil, false, SourceLayoutDefault, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := prepared.Finish(false); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if !prepared.State.OmitRegistryKeyFromPaths {
+		t.Fatal("prepared page state did not retain the path option")
+	}
+	wantSuffix := filepath.Join("failures", "artifacts", "run-1", "pages", "Home", "unauthenticated")
+	found := false
+	for _, path := range prepared.Paths() {
+		if strings.HasSuffix(path, wantSuffix) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("prepared paths = %#v; want suffix %q", prepared.Paths(), wantSuffix)
 	}
 }
 
