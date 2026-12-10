@@ -166,6 +166,9 @@ commit/state updates, sync, and cleanup. These phases can include CPU, network,
 and filesystem work; overlapping pages can make totals exceed batch elapsed time.
 Multi-page runs serialize publication only after capture; network and asset
 capture remain concurrent across workers.
+Git integration commits successful page changes once per crawl batch instead
+of once per page/profile. Per-page state is available to later pages while the
+batch is preparing so combined source trees remain correct.
 Domain allowlists accept exact hosts, `*.example.com` (any subdomain, but not
 the apex), or `*` (any host). The production asset allowlist uses `*`, allowing
 HTTP(S) assets and redirects to any host, including private or local addresses;

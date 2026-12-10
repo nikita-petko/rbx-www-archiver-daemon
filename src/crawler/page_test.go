@@ -1506,8 +1506,8 @@ func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 	if status := strings.TrimSpace(string(gitTestOutput(t, archiveRoot, "status", "--porcelain"))); status != "" {
 		t.Fatalf("Git worktree after concurrent commits = %q; want clean", status)
 	}
-	if commits := strings.TrimSpace(string(gitTestOutput(t, archiveRoot, "rev-list", "--count", "HEAD"))); commits != fmt.Sprint(pageCount) {
-		t.Fatalf("concurrent page commit count = %q; want %d", commits, pageCount)
+	if commits := strings.TrimSpace(string(gitTestOutput(t, archiveRoot, "rev-list", "--count", "HEAD"))); commits != "1" {
+		t.Fatalf("concurrent batch commit count = %q; want 1", commits)
 	}
 }
 

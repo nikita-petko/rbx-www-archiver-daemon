@@ -44,7 +44,15 @@ type RunOptions struct {
 }
 
 type batchPublication struct {
-	mu sync.Mutex
+	mu      sync.Mutex
+	entries []batchCommitEntry
+}
+
+type batchCommitEntry struct {
+	page  registry.Page
+	paths []string
+	state archive.PageState
+	crawl string
 }
 
 type CrawlLimits struct {
@@ -166,13 +174,96 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 			close(jobs)
 			workers.Wait()
 			err := errors.Join(runErrors...)
+			if commitErr := finishBatchCommit(ctx, archiveRoot, options, pages, stats, options.Batch.entries); commitErr != nil {
+				err = errors.Join(err, fmt.Errorf("batch Git commit: %w", commitErr))
+			}
 			glog.V(51).Infof("Crawl batch finished pages=%d failed=%t", len(pages), err != nil)
 			return err
 		}
 	}
 	close(jobs)
 	workers.Wait()
+	if commitErr := finishBatchCommit(ctx, archiveRoot, options, pages, stats, options.Batch.entries); commitErr != nil {
+		for index, page := range pages {
+			for _, entry := range options.Batch.entries {
+				if entry.page.Key == page.Key && entry.page.AccessProfile == page.AccessProfile {
+					if runErrors[index] == nil {
+						runErrors[index] = fmt.Errorf("batch Git commit: %w", commitErr)
+					}
+					stats[index].err = runErrors[index]
+					break
+				}
+			}
+		}
+	}
 	return errors.Join(runErrors...)
+}
+
+func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptions, pages []registry.Page, stats []pageRunStats, entries []batchCommitEntry) error {
+	if !options.GitIntegrationEnabled || len(entries) == 0 {
+		return nil
+	}
+	commits := make([]archive.BatchPageCommit, 0, len(entries))
+	for _, entry := range entries {
+		commits = append(commits, archive.BatchPageCommit{Paths: entry.paths, State: entry.state})
+	}
+	started := time.Now()
+	err := archive.CommitBatch(ctx, archiveRoot, fmt.Sprintf("Archive crawl batch (%d pages)", len(entries)), commits)
+	elapsed := time.Since(started)
+	if err == nil {
+		for _, entry := range entries {
+			for index, page := range pages {
+				if page.Key == entry.page.Key && page.AccessProfile == entry.page.AccessProfile {
+					stats[index].gitCommit = true
+					stats[index].commitStateTime += elapsed
+					break
+				}
+			}
+		}
+		glog.V(51).Infof("Local Git batch commit completed pages=%d elapsed=%s", len(entries), elapsed)
+		if options.GitHubIntegrationEnabled {
+			syncBatchGitHub(ctx, archiveRoot, options.GitHubConfig, entries, stats, pages)
+		}
+	} else {
+		for _, entry := range entries {
+			for index, page := range pages {
+				if page.Key == entry.page.Key && page.AccessProfile == entry.page.AccessProfile {
+					stats[index].commitStateTime += elapsed
+					break
+				}
+			}
+		}
+	}
+	return err
+}
+
+func syncBatchGitHub(ctx context.Context, archiveRoot string, config archive.GitHubConfig, entries []batchCommitEntry, stats []pageRunStats, pages []registry.Page) {
+	stopSyncStarted := time.Now()
+	commitSHA, pushErr := archive.PushGitHub(ctx, archiveRoot, config)
+	for _, entry := range entries {
+		status := archive.GitHubSyncStatus{
+			RegistryKey: entry.page.Key, AccessProfile: entry.page.AccessProfile, CrawlID: entry.crawl,
+			RemoteURL: config.RemoteURL, Status: "succeeded", AttemptedAt: time.Now().UTC(), CommitSHA: commitSHA,
+		}
+		if pushErr != nil {
+			status.Status = "failed"
+			status.Error = pushErr.Error()
+		}
+		for index, page := range pages {
+			if page.Key == entry.page.Key && page.AccessProfile == entry.page.AccessProfile {
+				stats[index].syncAttempted = true
+				stats[index].syncFailed = pushErr != nil
+				stats[index].syncTime += time.Since(stopSyncStarted)
+				if err := archive.WriteGitHubSyncStatus(archiveRoot, status); err != nil {
+					stats[index].syncStatusFailed = true
+				}
+				break
+			}
+		}
+	}
+	if pushErr != nil {
+		glog.Warningf("GitHub batch sync failed: %v", pushErr)
+	}
 }
 
 func RunPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions) (runErr error) {
@@ -486,7 +577,11 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	}
 	if options.GitIntegrationEnabled && complete {
 		stopGitCheck := measureDuration(&stats.gitCheckTime)
-		err := archive.CheckArchivePathsClean(ctx, archiveRoot, prepared.CheckPaths())
+		checkPaths := prepared.CheckPaths()
+		if options.Batch != nil {
+			checkPaths = checkPathsExcludingCombinedSources(checkPaths)
+		}
+		err := archive.CheckArchivePathsClean(ctx, archiveRoot, checkPaths)
 		stopGitCheck()
 		if err != nil {
 			return fmt.Errorf("check archive before update: %w", err)
@@ -532,19 +627,32 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	nextState := prepared.State
 
 	if options.GitIntegrationEnabled {
-		glog.V(51).Infof("Local Git commit starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
-		message := fmt.Sprintf("Archive page %s (%s) crawl %s", page.Key, page.AccessProfile, metadata.CrawlID)
-		stopCommit := measureDuration(&stats.commitStateTime)
-		err := archive.CommitPageRun(ctx, archiveRoot, message, prepared.Paths(), nextState)
-		stopCommit()
-		if err != nil {
-			return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)
-		}
-		stats.gitCommit = true
-		published = true
-		glog.V(51).Infof("Local Git commit completed page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
-		if options.GitHubIntegrationEnabled {
-			syncGitHub(ctx, archiveRoot, options.GitHubConfig, page, metadata.CrawlID, stats)
+		if options.Batch != nil {
+			stopCommit := measureDuration(&stats.commitStateTime)
+			options.Batch.entries = append(options.Batch.entries, batchCommitEntry{
+				page: page, paths: prepared.Paths(), state: nextState, crawl: metadata.CrawlID,
+			})
+			if err := archive.WritePageState(archiveRoot, nextState); err != nil {
+				stopCommit()
+				return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
+			}
+			stopCommit()
+			published = true
+		} else {
+			glog.V(51).Infof("Local Git commit starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
+			message := fmt.Sprintf("Archive page %s (%s) crawl %s", page.Key, page.AccessProfile, metadata.CrawlID)
+			stopCommit := measureDuration(&stats.commitStateTime)
+			err := archive.CommitPageRun(ctx, archiveRoot, message, prepared.Paths(), nextState)
+			stopCommit()
+			if err != nil {
+				return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)
+			}
+			stats.gitCommit = true
+			published = true
+			glog.V(51).Infof("Local Git commit completed page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
+			if options.GitHubIntegrationEnabled {
+				syncGitHub(ctx, archiveRoot, options.GitHubConfig, page, metadata.CrawlID, stats)
+			}
 		}
 	} else {
 		stopState := measureDuration(&stats.commitStateTime)
@@ -581,6 +689,19 @@ func syncGitHub(ctx context.Context, archiveRoot string, config archive.GitHubCo
 		glog.Warningf("Could not write GitHub sync status for page %s (%s) crawl %s: %v", page.Key, page.AccessProfile, crawlID, err)
 	}
 	glog.V(51).Infof("GitHub sync finished page=%q profile=%s crawl=%s status=%s", page.Key, page.AccessProfile, crawlID, status.Status)
+}
+
+func checkPathsExcludingCombinedSources(paths []string) []string {
+	filtered := make([]string, 0, len(paths))
+	for _, path := range paths {
+		clean := filepath.ToSlash(filepath.Clean(path))
+		if clean == "sources" || strings.HasPrefix(clean, "sources/") ||
+			strings.Contains(clean, "/sources/") || strings.HasSuffix(clean, "/sources") {
+			continue
+		}
+		filtered = append(filtered, path)
+	}
+	return filtered
 }
 
 func lockArchiveGitRun(root string) (func(), error) {

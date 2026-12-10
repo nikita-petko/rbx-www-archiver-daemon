@@ -39,6 +39,81 @@ func TestCommitPageRunInitializesRepositoryAndCommitsPageState(t *testing.T) {
 	}
 }
 
+func TestCommitBatchInitializesRepositoryAndCommitsAllStates(t *testing.T) {
+	setTestGitIdentity(t)
+	root := t.TempDir()
+	firstArtifact := filepath.Join(root, "pages", "home", "unauthenticated", "run-1", "page.html")
+	secondArtifact := filepath.Join(root, "pages", "login", "unauthenticated", "run-1", "page.html")
+	for _, artifact := range []string{firstArtifact, secondArtifact} {
+		if err := os.MkdirAll(filepath.Dir(artifact), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(artifact, []byte("<html></html>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := testPageState("run-1")
+	first.RegistryKey = "home"
+	second := testPageState("run-1")
+	second.RegistryKey = "login"
+	if err := CommitBatch(context.Background(), root, "Archive crawl batch (2 pages)", []BatchPageCommit{
+		{Paths: []string{filepath.Dir(firstArtifact)}, State: first},
+		{Paths: []string{filepath.Dir(secondArtifact)}, State: second},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if status := strings.TrimSpace(string(runGitTest(t, root, "status", "--porcelain"))); status != "" {
+		t.Fatalf("Git status after batch commit = %q", status)
+	}
+	if count := strings.TrimSpace(string(runGitTest(t, root, "rev-list", "--count", "HEAD"))); count != "1" {
+		t.Fatalf("batch commit count = %q; want 1", count)
+	}
+	for _, state := range []PageState{first, second} {
+		persisted, err := ReadPageState(root, state.RegistryKey, state.AccessProfile)
+		if err != nil || persisted == nil {
+			t.Fatalf("committed state %s = %#v, %v", state.RegistryKey, persisted, err)
+		}
+	}
+}
+
+func TestCommitBatchRollsBackStatesAndIndexOnCommitFailure(t *testing.T) {
+	setTestGitIdentity(t)
+	root := t.TempDir()
+	firstArtifact := filepath.Join(root, "pages", "home", "unauthenticated", "run-1", "page.html")
+	secondArtifact := filepath.Join(root, "pages", "login", "unauthenticated", "run-1", "page.html")
+	for _, artifact := range []string{firstArtifact, secondArtifact} {
+		if err := os.MkdirAll(filepath.Dir(artifact), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(artifact, []byte("<html></html>"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hookPath := filepath.Join(root, ".git", "hooks", "pre-commit")
+	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first := testPageState("run-1")
+	first.RegistryKey = "home"
+	second := testPageState("run-1")
+	second.RegistryKey = "login"
+	if err := CommitBatch(context.Background(), root, "Archive crawl batch (2 pages)", []BatchPageCommit{
+		{Paths: []string{filepath.Dir(firstArtifact)}, State: first},
+		{Paths: []string{filepath.Dir(secondArtifact)}, State: second},
+	}); err == nil {
+		t.Fatal("CommitBatch() error = nil; want pre-commit hook failure")
+	}
+	status := runGitTest(t, root, "status", "--porcelain")
+	if !strings.Contains(string(status), "?? pages/") ||
+		strings.Contains(string(status), "state/pages/") {
+		t.Fatalf("Git status after failed batch commit = %q; want only uncommitted artifacts", status)
+	}
+}
+
 func TestCommitPageRunRollsBackStateAndIndexOnCommitFailure(t *testing.T) {
 	setTestGitIdentity(t)
 	root := t.TempDir()
@@ -46,6 +121,7 @@ func TestCommitPageRunRollsBackStateAndIndexOnCommitFailure(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(firstArtifact), 0755); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := os.WriteFile(firstArtifact, []byte("first"), 0644); err != nil {
 		t.Fatal(err)
 	}
