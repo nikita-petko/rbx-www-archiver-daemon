@@ -692,6 +692,7 @@ func prefetchBatchBundles(ctx context.Context, site *registry.Registry, pages []
 		pageIndex int
 		url       string
 		depth     int
+		assetType string
 	}
 	queues := make([][]workItem, len(pages))
 	seen := make([]map[string]bool, len(pages))
@@ -705,10 +706,14 @@ func prefetchBatchBundles(ctx context.Context, site *registry.Registry, pages []
 				continue
 			}
 			seen[index][reference.URL] = true
+			assetType := reference.AssetType
+			if assetType == "" {
+				assetType = "javascript"
+			}
 			if len(queues[index]) >= limits.MaxAssetsPerRun {
 				break
 			}
-			queues[index] = append(queues[index], workItem{pageIndex: index, url: reference.URL})
+			queues[index] = append(queues[index], workItem{pageIndex: index, url: reference.URL, assetType: assetType})
 		}
 	}
 	for {
@@ -757,8 +762,13 @@ func prefetchBatchBundles(ctx context.Context, site *registry.Registry, pages []
 			if err != nil || baseURL.Hostname() == "" || !site.AllowsAssetURL(baseURL.String()) {
 				baseURL, _ = url.Parse(item.url)
 			}
-			scan := bundle.ScanJavaScript(resource.Content, limits.MaxAssetsPerRun)
-			for _, nested := range scan.Bundles {
+			var nestedURLs []string
+			if item.assetType == "css" {
+				nestedURLs = bundle.ScanCSS(resource.Content, limits.MaxAssetsPerRun).Imports
+			} else {
+				nestedURLs = bundle.ScanJavaScript(resource.Content, limits.MaxAssetsPerRun).Bundles
+			}
+			for _, nested := range nestedURLs {
 				resolved, err := normalizeBundleURL(baseURL, nested)
 				if err != nil || !site.AllowsAssetURL(resolved) {
 					continue
@@ -775,7 +785,7 @@ func prefetchBatchBundles(ctx context.Context, site *registry.Registry, pages []
 					continue
 				}
 				queues[item.pageIndex] = append(queues[item.pageIndex], workItem{
-					pageIndex: item.pageIndex, url: resolved, depth: item.depth + 1,
+					pageIndex: item.pageIndex, url: resolved, depth: item.depth + 1, assetType: item.assetType,
 				})
 			}
 		}
@@ -1302,14 +1312,14 @@ func discoverBundleReferences(site *registry.Registry, pageURL *url.URL, documen
 		resolvedURL, err := normalizeBundleURL(pageURL, reference.URL)
 		if err != nil {
 			references = append(references, archive.BundleReference{
-				URL: reference.URL, Names: reference.Names, Sources: reference.Sources,
+				URL: reference.URL, AssetType: reference.AssetType, Names: reference.Names, Sources: reference.Sources,
 				PolicyStatus: "rejected", PolicyError: "invalid or unsupported bundle URL",
 			})
 			continue
 		}
 		if !site.AllowsAssetURL(resolvedURL) {
 			references = append(references, archive.BundleReference{
-				URL: resolvedURL, Names: reference.Names, Sources: reference.Sources,
+				URL: resolvedURL, AssetType: reference.AssetType, Names: reference.Names, Sources: reference.Sources,
 				PolicyStatus: "excluded", PolicyError: "bundle host is outside the asset-domain allowlist",
 			})
 			continue
@@ -1321,7 +1331,7 @@ func discoverBundleReferences(site *registry.Registry, pageURL *url.URL, documen
 		}
 		byURL[resolvedURL] = len(references)
 		references = append(references, archive.BundleReference{
-			URL: resolvedURL, Names: reference.Names, Sources: reference.Sources,
+			URL: resolvedURL, AssetType: reference.AssetType, Names: reference.Names, Sources: reference.Sources,
 			PolicyStatus: "allowed",
 		})
 	}
@@ -1364,6 +1374,13 @@ func mergeStrings(existing, added []string) []string {
 		}
 	}
 	return merged
+}
+
+func bundleAssetType(assetType string) string {
+	if assetType == "css" {
+		return "css"
+	}
+	return "javascript"
 }
 
 type assetCaptureBudget struct {
@@ -1533,6 +1550,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		item := queue[index]
 		delete(queued, item.reference.URL)
 		bundleMetadata := archive.BundleMetadata{
+			AssetType:        bundleAssetType(item.reference.AssetType),
 			BundleNames:      append([]string(nil), item.reference.Names...),
 			BundleSources:    append([]string(nil), item.reference.Sources...),
 			URL:              item.reference.URL,
@@ -1635,7 +1653,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		}
 		if resource.Status == "archived" && strings.Contains(strings.ToLower(resource.ContentType), "text/html") {
 			resource.Status = "failed"
-			resource.Error = "bundle response was HTML, not JavaScript"
+			resource.Error = "bundle response was HTML, not source code"
 			resource.Content = nil
 			budget.fetched[item.reference.URL] = resource
 			fetchStatus = "failed"
@@ -1663,15 +1681,22 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				responseURL.Hostname() != "" && site.AllowsAssetURL(responseURL.String()) {
 				referenceBaseURL = responseURL
 			}
-			scan := bundle.ScanJavaScript(resource.Content, budget.limits.MaxAssetsPerRun)
-			if scan.Truncated {
-				truncated = true
+			var nestedURLs []string
+			var sourceMaps []string
+			if bundleMetadata.AssetType == "css" {
+				scan := bundle.ScanCSS(resource.Content, budget.limits.MaxAssetsPerRun)
+				nestedURLs, sourceMaps = scan.Imports, scan.SourceMaps
+				truncated = truncated || scan.Truncated
+			} else {
+				scan := bundle.ScanJavaScript(resource.Content, budget.limits.MaxAssetsPerRun)
+				nestedURLs, sourceMaps = scan.Bundles, scan.SourceMaps
+				truncated = truncated || scan.Truncated
 			}
-			discoveredSourceMaps = scan.SourceMaps
-			for _, nestedURL := range scan.Bundles {
+			discoveredSourceMaps = sourceMaps
+			for _, nestedURL := range nestedURLs {
 				resolvedURL, resolveErr := normalizeBundleURL(referenceBaseURL, nestedURL)
 				reference := archive.BundleReference{
-					URL: nestedURL, Names: nil, Sources: nil, PolicyStatus: "rejected",
+					URL: nestedURL, AssetType: bundleMetadata.AssetType, Names: nil, Sources: nil, PolicyStatus: "rejected",
 					PolicyError: "invalid or unsupported nested bundle URL",
 				}
 				if resolveErr == nil {
@@ -2178,7 +2203,7 @@ func readPreviousBundleContent(root string, state archive.BundleValidatorState, 
 	if relativePath == "." || relativePath == ".." ||
 		strings.HasPrefix(relativePath, ".."+string(filepath.Separator)) ||
 		!strings.HasPrefix(filepath.ToSlash(relativePath), "bundles/") ||
-		filepath.Base(relativePath) != "bundle.js" {
+		(filepath.Base(relativePath) != "bundle.js" && filepath.Base(relativePath) != "bundle.css") {
 		return nil, fmt.Errorf("previous bundle path is outside the bundle archive")
 	}
 	rootPath, err := filepath.Abs(root)

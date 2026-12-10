@@ -1815,13 +1815,13 @@ func TestRunPagesBatchModeFetchesPagesBeforeBundleDependencyWaves(t *testing.T) 
 		case "/one":
 			_, _ = w.Write([]byte(`<script src="/one.js"></script>`))
 		case "/two":
-			_, _ = w.Write([]byte(`<script src="/two.js"></script>`))
+			_, _ = w.Write([]byte(`<link rel="stylesheet" href="/two.css">`))
 		case "/one.js":
 			w.Header().Set("Content-Type", "application/javascript")
 			_, _ = w.Write([]byte(`import('/one-dep.js');`))
-		case "/two.js":
-			w.Header().Set("Content-Type", "application/javascript")
-			_, _ = w.Write([]byte(`import('/two-dep.js');`))
+		case "/two.css":
+			w.Header().Set("Content-Type", "text/css")
+			_, _ = w.Write([]byte(`@import "/two-dep.css";`))
 		default:
 			w.Header().Set("Content-Type", "application/javascript")
 			_, _ = w.Write([]byte(`export {};`))
@@ -1862,13 +1862,13 @@ func TestRunPagesBatchModeFetchesPagesBeforeBundleDependencyWaves(t *testing.T) 
 	for index, request := range requests {
 		positions[request] = index
 	}
-	for _, path := range []string{"/one.js", "/two.js", "/one-dep.js", "/two-dep.js"} {
+	for _, path := range []string{"/one.js", "/two.css", "/one-dep.js", "/two-dep.css"} {
 		if _, exists := positions[path]; !exists {
 			t.Errorf("missing request %s in %v", path, requests)
 		}
 	}
-	lastRoot := max(positions["/one.js"], positions["/two.js"])
-	firstDependency := min(positions["/one-dep.js"], positions["/two-dep.js"])
+	lastRoot := max(positions["/one.js"], positions["/two.css"])
+	firstDependency := min(positions["/one-dep.js"], positions["/two-dep.css"])
 	if firstDependency < lastRoot {
 		t.Fatalf("recursive dependencies were fetched before all roots: %v", requests)
 	}
@@ -2223,6 +2223,68 @@ func TestRunPageFetchesAndArchivesOnlyAllowlistedBundles(t *testing.T) {
 	state, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
 	if err != nil || state == nil {
 		t.Fatalf("page state = %#v, %v; want successful state despite excluded script", state, err)
+	}
+}
+
+func TestRunPageCapturesCSSImportsAndSourceMaps(t *testing.T) {
+	requests := make(map[string]int)
+	var requestMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestMu.Lock()
+		requests[r.URL.Path]++
+		requestMu.Unlock()
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><link rel="stylesheet" href="/site.css"></head></html>`))
+		case "/site.css":
+			w.Header().Set("Content-Type", "text/css")
+			_, _ = w.Write([]byte(`@import "./nested.css"; /*# sourceMappingURL=site.css.map */ body { color: red; }`))
+		case "/nested.css":
+			w.Header().Set("Content-Type", "text/css")
+			_, _ = w.Write([]byte(`body { background: white; }`))
+		case "/site.css.map":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":3,"sources":["src/site.css"],"sourcesContent":["body { color: red; }"],"mappings":""}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatalf("RunPage() error = %v", err)
+	}
+
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if metadata.BundleCaptureStatus != "complete" || len(metadata.Bundles) != 2 {
+		t.Fatalf("bundle capture metadata = %#v", metadata.Bundles)
+	}
+	if len(metadata.BundleReferences) != 1 || metadata.BundleReferences[0].AssetType != "css" {
+		t.Fatalf("stylesheet reference metadata = %#v", metadata.BundleReferences)
+	}
+	for index, wantURL := range []string{"/site.css", "/nested.css"} {
+		bundle := metadata.Bundles[index]
+		if bundle.AssetType != "css" || bundle.FetchStatus != "archived" ||
+			!strings.HasSuffix(bundle.ArchivePath, "bundle.css") ||
+			!strings.HasSuffix(bundle.URL, wantURL) {
+			t.Fatalf("CSS bundle %d = %#v", index, bundle)
+		}
+		if _, err := os.Stat(filepath.Join(archiveRoot, filepath.FromSlash(bundle.ArchivePath))); err != nil {
+			t.Fatalf("CSS bundle file missing: %v", err)
+		}
+	}
+	if len(metadata.Bundles[0].SourceMaps) != 1 ||
+		metadata.Bundles[0].SourceMaps[0].FetchStatus != "archived" ||
+		metadata.Bundles[0].SourceMaps[0].ParseStatus != "parsed" {
+		t.Fatalf("CSS source map metadata = %#v", metadata.Bundles[0].SourceMaps)
+	}
+	requestMu.Lock()
+	defer requestMu.Unlock()
+	if requests["/site.css"] != 1 || requests["/nested.css"] != 1 || requests["/site.css.map"] != 1 {
+		t.Fatalf("CSS requests = %#v; want one fetch per stylesheet and source map", requests)
 	}
 }
 

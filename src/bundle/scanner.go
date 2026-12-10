@@ -12,12 +12,72 @@ var (
 	jsStaticImport        = regexp.MustCompile(`(?:^|[;{}\r\n])\s*import\s+(?:[a-zA-Z0-9_$*{},\s]+\s+from\s+)?$`)
 	sourceMapLinePattern  = regexp.MustCompile(`(?m)//[#@]\s*sourceMappingURL\s*=\s*([^\s]+)`)
 	sourceMapBlockPattern = regexp.MustCompile(`/\*[#@]\s*sourceMappingURL\s*=\s*([^*]+)\*/`)
+	cssCommentPattern     = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	cssImportPattern      = regexp.MustCompile(`(?is)@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)|"([^"]+)"|'([^']+)')`)
 )
 
 type JavaScriptReferences struct {
 	Bundles    []string
 	SourceMaps []string
 	Truncated  bool
+}
+
+type CSSReferences struct {
+	Imports    []string
+	SourceMaps []string
+	Truncated  bool
+}
+
+func ScanCSS(content []byte, limit int) CSSReferences {
+	result := CSSReferences{}
+	if limit <= 0 {
+		result.Truncated = len(content) > 0
+		return result
+	}
+
+	cleaned := cssCommentPattern.ReplaceAll(content, []byte(" "))
+	offset := 0
+	seen := make(map[string]struct{})
+	for offset < len(cleaned) {
+		location := cssImportPattern.FindSubmatchIndex(cleaned[offset:])
+		if location == nil {
+			break
+		}
+		matchEnd := offset + location[1]
+		value := ""
+		for group := 2; group < len(location); group += 2 {
+			if location[group] >= 0 && location[group+1] >= 0 {
+				value = strings.TrimSpace(string(cleaned[offset+location[group] : offset+location[group+1]]))
+				break
+			}
+		}
+		offset = matchEnd
+		if value == "" || strings.HasPrefix(strings.ToLower(value), "data:") {
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		if len(result.Imports) >= limit {
+			result.Truncated = true
+			break
+		}
+		seen[value] = struct{}{}
+		result.Imports = append(result.Imports, value)
+	}
+
+	lineMaps, lineTruncated := uniqueMatches(sourceMapLinePattern, content, limit)
+	blockMaps, blockTruncated := uniqueMatches(sourceMapBlockPattern, content, limit)
+	for i := range lineMaps {
+		lineMaps[i] = strings.TrimRight(lineMaps[i], ";")
+	}
+	for i := range blockMaps {
+		blockMaps[i] = strings.TrimSpace(blockMaps[i])
+	}
+	var mapTruncated bool
+	result.SourceMaps, mapTruncated = mergeLimited(lineMaps, blockMaps, limit)
+	result.Truncated = result.Truncated || lineTruncated || blockTruncated || mapTruncated
+	return result
 }
 
 func ScanJavaScript(content []byte, limit int) JavaScriptReferences {

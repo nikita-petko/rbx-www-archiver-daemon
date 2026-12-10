@@ -13,6 +13,8 @@ func TestDiscoverBundleReferencesAndMetadata(t *testing.T) {
 			<script src="/home.js" data-bundlename="Home" data-bundle-source="home"></script>
 			<script src="/home.js" data-bundlename="HomeAlias" data-bundle-source="navigation"></script>
 			<link rel="modulepreload" href="/module.js" data-bundle-source="module">
+			<link rel="stylesheet" href="/site.css">
+			<link rel="preload" as="style" href="/preloaded.css">
 			<script>var inlineOnly = true;</script>
 		</head><body></body></html>
 	`))
@@ -21,17 +23,21 @@ func TestDiscoverBundleReferencesAndMetadata(t *testing.T) {
 	}
 
 	got, truncated := Discover(document, 10)
-	if truncated || len(got) != 2 {
-		t.Fatalf("Discover() returned %d references, truncated=%t; want two complete references", len(got), truncated)
+	if truncated || len(got) != 4 {
+		t.Fatalf("Discover() returned %d references, truncated=%t; want four complete references", len(got), truncated)
 	}
 	reference := got[0]
-	if reference.URL != "/home.js" ||
+	if reference.URL != "/home.js" || reference.AssetType != "javascript" ||
 		strings.Join(reference.Names, ",") != "Home,HomeAlias" ||
 		strings.Join(reference.Sources, ",") != "home,navigation" {
 		t.Fatalf("reference = %#v", reference)
 	}
-	if got[1].URL != "/module.js" || strings.Join(got[1].Sources, ",") != "module" {
+	if got[1].URL != "/module.js" || got[1].AssetType != "javascript" || strings.Join(got[1].Sources, ",") != "module" {
 		t.Fatalf("modulepreload reference = %#v", got[1])
+	}
+	if got[2].URL != "/site.css" || got[2].AssetType != "css" ||
+		got[3].URL != "/preloaded.css" || got[3].AssetType != "css" {
+		t.Fatalf("stylesheet references = %#v, %#v", got[2], got[3])
 	}
 }
 
@@ -116,5 +122,20 @@ func TestScanJavaScriptUsesLiteralLoadReferences(t *testing.T) {
 	want := "./dynamic.js,side-effect.js,./widget.js,/worker.js,/script.js"
 	if got.Truncated || strings.Join(got.Bundles, ",") != want {
 		t.Fatalf("nested bundle refs = %#v; want %s", got, want)
+	}
+}
+
+func TestScanCSSFindsImportsAndSourceMaps(t *testing.T) {
+	content := []byte(`
+		/* @import "ignored.css"; */
+		@import url("./base.css");
+		@import "../theme.css" screen;
+		@import url(data:text/css;base64,abc);
+		/*# sourceMappingURL=maps/site.css.map */
+	`)
+	got := ScanCSS(content, 10)
+	if got.Truncated || strings.Join(got.Imports, ",") != "./base.css,../theme.css" ||
+		strings.Join(got.SourceMaps, ",") != "maps/site.css.map" {
+		t.Fatalf("CSS references = %#v", got)
 	}
 }

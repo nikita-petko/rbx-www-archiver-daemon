@@ -58,6 +58,7 @@ type PageMetadata struct {
 
 type BundleReference struct {
 	URL          string   `json:"url"`
+	AssetType    string   `json:"asset_type,omitempty"`
 	Names        []string `json:"bundle_names,omitempty"`
 	Sources      []string `json:"bundle_sources,omitempty"`
 	PolicyStatus string   `json:"policy_status"`

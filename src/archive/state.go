@@ -234,7 +234,7 @@ func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
 	assets := make([]assetDigestInput, 0, len(metadata.Bundles)+len(metadata.MiscAssets))
 	for _, bundle := range metadata.Bundles {
 		if bundle.FetchStatus == "excluded" {
-			assets = append(assets, assetDigestInput{URL: bundle.URL, Kind: "excluded-javascript-bundle"})
+			assets = append(assets, assetDigestInput{URL: bundle.URL, Kind: "excluded-" + bundleAssetKind(bundle.AssetType)})
 			continue
 		}
 		if bundle.FetchStatus != "archived" && bundle.FetchStatus != "not_modified" {
@@ -248,7 +248,7 @@ func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
 			bundleDigest := sha256.Sum256(bundle.Content)
 			digest = hex.EncodeToString(bundleDigest[:])
 		}
-		assets = append(assets, assetDigestInput{URL: bundle.URL, Kind: "javascript-bundle", SHA256: digest})
+		assets = append(assets, assetDigestInput{URL: bundle.URL, Kind: bundleAssetKind(bundle.AssetType), SHA256: digest})
 		for _, sourceMap := range bundle.SourceMaps {
 			if sourceMap.FetchStatus == "skipped" && sourceMap.SkipReason == "configured_host" {
 				continue
@@ -299,6 +299,13 @@ func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
 	}
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:]), true
+}
+
+func bundleAssetKind(assetType string) string {
+	if assetType == "css" {
+		return "css-bundle"
+	}
+	return "javascript-bundle"
 }
 
 func boolPointer(value bool) *bool {

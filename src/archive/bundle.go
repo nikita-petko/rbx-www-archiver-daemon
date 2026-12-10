@@ -15,6 +15,7 @@ import (
 type BundleMetadata struct {
 	BundleName        string              `json:"bundle_name"`
 	BundleNameMissing bool                `json:"bundle_name_missing"`
+	AssetType         string              `json:"asset_type,omitempty"`
 	BundleNames       []string            `json:"declared_bundle_names,omitempty"`
 	BundleSources     []string            `json:"bundle_sources,omitempty"`
 	URL               string              `json:"url"`
@@ -83,6 +84,14 @@ func writeBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 			writeErrors = append(writeErrors, fmt.Errorf("bundle %d has no URL", index))
 			continue
 		}
+		if bundle.AssetType == "" {
+			bundle.AssetType = "javascript"
+		} else if bundle.AssetType != "javascript" && bundle.AssetType != "css" {
+			bundle.FetchStatus = "archive_failed"
+			bundle.FetchError = fmt.Sprintf("unsupported bundle asset type %q", bundle.AssetType)
+			writeErrors = append(writeErrors, fmt.Errorf("bundle %d has unsupported asset type %q", index, bundle.AssetType))
+			continue
+		}
 
 		digest := sha256.Sum256(bundle.Content)
 		bundle.SHA256 = hex.EncodeToString(digest[:])
@@ -130,7 +139,7 @@ func writeBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 			safeSegment(registryKey),
 			safeSegment(crawlID),
 			hex.EncodeToString(observationID[:8]),
-			"bundle.js",
+			bundleAssetFilename(bundle.AssetType),
 		))
 		staging, err := os.MkdirTemp(parent, ".bundle-pending-")
 		if err != nil {
@@ -139,7 +148,7 @@ func writeBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 			continue
 		}
 		metadataPath := filepath.Join(staging, "metadata.json")
-		bundlePath := filepath.Join(staging, "bundle.js")
+		bundlePath := filepath.Join(staging, bundleAssetFilename(bundle.AssetType))
 		existingBundle := ""
 		if reusePath != nil {
 			existingBundle = reusePath(*bundle, nil)
@@ -204,6 +213,13 @@ func writeBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 		}
 	}
 	return results, errors.Join(writeErrors...)
+}
+
+func bundleAssetFilename(assetType string) string {
+	if assetType == "css" {
+		return "bundle.css"
+	}
+	return "bundle.js"
 }
 
 func writeStagedFileReusing(path string, content []byte, existingPath, expectedSHA256 string) error {

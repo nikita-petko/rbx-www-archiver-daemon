@@ -8,9 +8,10 @@ import (
 )
 
 type Reference struct {
-	URL     string
-	Names   []string
-	Sources []string
+	URL       string
+	AssetType string
+	Names     []string
+	Sources   []string
 }
 
 func Discover(document *gohtml.Node, limit int) ([]Reference, bool) {
@@ -24,7 +25,7 @@ func Discover(document *gohtml.Node, limit int) ([]Reference, bool) {
 	var visit func(*gohtml.Node)
 	visit = func(node *gohtml.Node) {
 		if node.Type == gohtml.ElementNode {
-			rawURL, hasURL := bundleURLAttribute(node)
+			rawURL, assetType, hasURL := bundleURLAttribute(node)
 			rawURL = strings.TrimSpace(rawURL)
 			if hasURL && rawURL != "" {
 				name, _ := html.Attribute(node, "data-bundlename")
@@ -38,9 +39,10 @@ func Discover(document *gohtml.Node, limit int) ([]Reference, bool) {
 				} else if len(references) < limit {
 					byURL[rawURL] = len(references)
 					references = append(references, Reference{
-						URL:     rawURL,
-						Names:   appendUnique(nil, name),
-						Sources: appendUnique(nil, source),
+						URL:       rawURL,
+						AssetType: assetType,
+						Names:     appendUnique(nil, name),
+						Sources:   appendUnique(nil, source),
 					})
 				} else {
 					truncated = true
@@ -57,19 +59,26 @@ func Discover(document *gohtml.Node, limit int) ([]Reference, bool) {
 	return references, truncated
 }
 
-func bundleURLAttribute(node *gohtml.Node) (string, bool) {
+func bundleURLAttribute(node *gohtml.Node) (string, string, bool) {
 	switch {
 	case strings.EqualFold(node.Data, "script"):
-		return html.Attribute(node, "src")
+		rawURL, ok := html.Attribute(node, "src")
+		return rawURL, "javascript", ok
 	case strings.EqualFold(node.Data, "link"):
 		rel, _ := html.Attribute(node, "rel")
 		as, _ := html.Attribute(node, "as")
 		if hasRelToken(rel, "modulepreload") ||
 			(hasRelToken(rel, "preload") && strings.EqualFold(as, "script")) {
-			return html.Attribute(node, "href")
+			rawURL, ok := html.Attribute(node, "href")
+			return rawURL, "javascript", ok
+		}
+		if hasRelToken(rel, "stylesheet") ||
+			(hasRelToken(rel, "preload") && strings.EqualFold(as, "style")) {
+			rawURL, ok := html.Attribute(node, "href")
+			return rawURL, "css", ok
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 func hasRelToken(rel, token string) bool {
