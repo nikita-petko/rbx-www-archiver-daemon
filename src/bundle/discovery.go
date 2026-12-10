@@ -62,7 +62,7 @@ type Reference struct {
 }
 
 func Discover(document *gohtml.Node, limit int) ([]Reference, bool) {
-	if limit <= 0 {
+	if limit < 0 {
 		return nil, document != nil
 	}
 
@@ -83,7 +83,7 @@ func Discover(document *gohtml.Node, limit int) ([]Reference, bool) {
 				if index, exists := byURL[rawURL]; exists {
 					references[index].Names = appendUnique(references[index].Names, name)
 					references[index].Sources = appendUnique(references[index].Sources, source)
-				} else if len(references) < limit {
+				} else if limit == 0 || len(references) < limit {
 					byURL[rawURL] = len(references)
 					references = append(references, Reference{
 						URL:       rawURL,

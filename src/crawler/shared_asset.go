@@ -115,7 +115,7 @@ func (shared *sharedAssetFetches) cachedResult(key assetFlightKey, budget *asset
 	if !shared.cacheAssets || !ok {
 		return assetFlightResult{}, false
 	}
-	if int64(len(entry.result.resource.Content)) > key.responseLimit {
+	if key.responseLimit > 0 && int64(len(entry.result.resource.Content)) > key.responseLimit {
 		return assetFlightResult{}, false
 	}
 	if budget != nil && budget.memory != nil {

@@ -30,7 +30,7 @@ type CSSReferences struct {
 
 func ScanCSS(content []byte, limit int) CSSReferences {
 	result := CSSReferences{}
-	if limit <= 0 {
+	if limit < 0 {
 		result.Truncated = len(content) > 0
 		return result
 	}
@@ -58,7 +58,7 @@ func ScanCSS(content []byte, limit int) CSSReferences {
 		if _, exists := seen[value]; exists {
 			continue
 		}
-		if len(result.Imports) >= limit {
+		if limit > 0 && len(result.Imports) >= limit {
 			result.Truncated = true
 			break
 		}
@@ -82,7 +82,7 @@ func ScanCSS(content []byte, limit int) CSSReferences {
 
 func ScanJavaScript(content []byte, limit int) JavaScriptReferences {
 	result := JavaScriptReferences{}
-	if limit <= 0 {
+	if limit < 0 {
 		result.Truncated = len(content) > 0
 		return result
 	}
@@ -121,7 +121,7 @@ func uniqueBundleMatches(content []byte, limit int) ([]string, bool) {
 		if _, exists := seen[value]; exists {
 			continue
 		}
-		if len(results) >= limit {
+		if limit > 0 && len(results) >= limit {
 			return results, true
 		}
 		seen[value] = struct{}{}
@@ -143,8 +143,9 @@ func isBundleReference(content []byte, start, end int) bool {
 }
 
 func uniqueMatches(pattern *regexp.Regexp, content []byte, limit int) ([]string, bool) {
-	results := make([]string, 0, limit)
-	seen := make(map[string]struct{}, limit)
+	capacity := max(0, limit)
+	results := make([]string, 0, capacity)
+	seen := make(map[string]struct{}, capacity)
 	offset := 0
 	for offset < len(content) {
 		location := pattern.FindSubmatchIndex(content[offset:])
@@ -163,7 +164,7 @@ func uniqueMatches(pattern *regexp.Regexp, content []byte, limit int) ([]string,
 		if _, exists := seen[value]; exists {
 			continue
 		}
-		if len(results) >= limit {
+		if limit > 0 && len(results) >= limit {
 			return results, true
 		}
 		seen[value] = struct{}{}
@@ -173,14 +174,15 @@ func uniqueMatches(pattern *regexp.Regexp, content []byte, limit int) ([]string,
 }
 
 func mergeLimited(first, second []string, limit int) ([]string, bool) {
-	results := make([]string, 0, limit)
-	seen := make(map[string]struct{}, limit)
+	capacity := max(0, limit)
+	results := make([]string, 0, capacity)
+	seen := make(map[string]struct{}, capacity)
 	for _, values := range [][]string{first, second} {
 		for _, value := range values {
 			if _, exists := seen[value]; exists {
 				continue
 			}
-			if len(results) >= limit {
+			if limit > 0 && len(results) >= limit {
 				return results, true
 			}
 			seen[value] = struct{}{}

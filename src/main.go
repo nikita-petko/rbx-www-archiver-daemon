@@ -43,8 +43,8 @@ func main() {
 	if *flags.MaxConcurrency < 1 {
 		glog.Fatalf("--max-concurrency must be greater than zero")
 	}
-	if *flags.MaxAssetConcurrency < 1 || *flags.MaxAssetsPerRun < 1 || *flags.MaxBundleReferencesPerPage < 1 ||
-		*flags.MaxAssetResponseBytes < 1 || *flags.MaxAssetRunBytes < 1 || *flags.MaxCommittedMemoryBytes < 0 {
+	if *flags.MaxAssetConcurrency < 1 || *flags.MaxAssetsPerRun < 0 || *flags.MaxBundleReferencesPerPage < 0 ||
+		*flags.MaxAssetResponseBytes < 0 || *flags.MaxAssetRunBytes < 0 || *flags.MaxCommittedMemoryBytes < 0 {
 		glog.Fatalf("Crawl limits are invalid")
 	}
 	mode := archive.LayoutMode(*flags.ArchiveLayout)
@@ -84,6 +84,7 @@ func main() {
 				MaxAssetRunBytes:           *flags.MaxAssetRunBytes,
 				MaxAssetConcurrency:        *flags.MaxAssetConcurrency,
 				MaxCommittedMemoryBytes:    *flags.MaxCommittedMemoryBytes,
+				ZeroMeansUnlimited:         true,
 			},
 			GitHubConfig: archive.GitHubConfig{
 				RemoteURL:  *flags.GitHubRemoteURL,

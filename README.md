@@ -7,13 +7,63 @@
 
 ## Brief description
 
+`rbx-www-archiver-daemon` is a Go application that periodically captures
+configured Roblox web pages and their frontend assets. It can run once for a
+manual crawl or repeat at a configured interval, storing page responses,
+JavaScript and CSS bundles, source maps, and recovered sources in a local
+archive.
+
 ## Detailed description
 
+The page registry defines the routes to request, their expected page
+identities, access profiles, and expected HTTP status codes. For each selected
+page/profile, the crawler validates the response, discovers allowed bundle
+links and recursive JavaScript dependencies, and captures related assets
+within per-page and per-run limits. Page and asset results are recorded with
+metadata so that incomplete captures are distinguishable from successful
+ones.
+
+The archive can preserve each crawl historically or keep stable paths for
+Git-friendly diffs. Captured source maps are parsed, and recovered source files
+from successful page/profile runs are combined into a source tree. Optional
+local Git commits and GitHub pushes provide versioned or remote storage; these
+integrations are independent of whether the process runs once or as a daemon.
+
 ## Pipeline
+
+1. Load and validate the page registry and page-name map, select enabled
+   pages/profiles, and verify Roblox authentication if authenticated pages
+   were selected.
+2. Fetch each page and validate its HTTP status and observed identity.
+3. Filter bundle links against the configured policy, perform change
+   detection, and capture bundles, recursive dependencies, source maps, and
+   configured additional assets within the crawl limits.
+4. Prepare page artifacts and the combined source tree. Publish only complete
+   results as successful state; record failed or incomplete attempts
+   separately.
+5. Optionally commit completed archive changes to local Git and synchronize
+   successful commits to GitHub.
+6. Exit after one crawl with `--pulse`, or repeat work at `--interval`.
 
 ## Features
 
 ### Application features
+
+- Select pages and access profiles from JSON configuration, with page identity
+  and expected-status validation.
+- Capture and recursively discover JavaScript dependencies, CSS bundles, and
+  source maps. Bundle and source-map capture limits prevent unbounded work.
+- Detect unchanged pages before recapturing assets. The optional
+  bundle-links-only mode compares filtered script and stylesheet URLs instead
+  of page content.
+- Bound page concurrency, asset concurrency, response sizes, per-page asset
+  bytes, and retained asset-buffer memory.
+- Choose historical or stable Git-oriented archive paths, and choose the
+  default combined-source format or a sources-only tree.
+- Show live terminal progress where supported and print a crawl summary with
+  page, HTTP, asset, memory, timing, and Git results.
+- Run as a one-shot command or as a recurring daemon; optionally commit locally
+  and push successful commits to GitHub.
 
 ### Repository features
 
@@ -96,8 +146,8 @@ configuration to be supplied through flags or environment variables.
 
 ## Usage
 
-Run `bin/debug/<os>/<arch>/rbx-www-archiver-daemon --help` for the generated
-flag help, or run from source:
+Run `bin/debug/<os>/<arch>/rbx-www-archiver-daemon --help` for flag help, or
+run from source:
 
 ```sh
 cd src
@@ -262,17 +312,8 @@ Git integration refuses to overwrite uncommitted or ignored changes in paths
 it updates. Existing archives and the former `current/` view are not migrated
 or deleted.
 Recursive bundle discovery is limited to eight nested levels; deeper
-references are recorded as skipped rather than fetched. For example:
-
-```sh
-go run -mod=vendor main.go \
-  --page-registry ../config/page-registry.json \
-  --page-name-map ../config/path-page-names.json \
-  --page-keys landing \
-  --access-profiles unauthenticated \
-  --archive-root ../archive \
-  --pulse
-```
+references are recorded as skipped rather than fetched. See the
+[one-shot run example](#example-one-shot-run) for a sample command.
 
 Per-run bounds can be raised with `--max-assets-per-run` (default 100),
 `--max-bundle-references-per-page` (100), `--max-asset-response-bytes`
@@ -347,11 +388,110 @@ worktree under `.git/archiver-sync-status/`.
 
 ### Example: one-shot run
 
+From the repository root, this captures the configured `landing` page for the
+unauthenticated profile and exits:
+
+```sh
+cd src
+go run -mod=vendor main.go \
+  --page-registry ../config/page-registry.json \
+  --page-name-map ../config/path-page-names.json \
+  --page-keys landing \
+  --access-profiles unauthenticated \
+  --archive-root ../archive \
+  --pulse
+```
+
+Omit `--pulse` to run repeatedly at the configured interval (five minutes by
+default). Environment variables can be used instead of flags; when both are
+set, the environment variable takes precedence.
+
 ### Application flags and environment variables
+
+The following options configure the current application. Size values are in
+bytes and durations use Go duration syntax, such as `30s` or `5m`. Path
+defaults are relative to the process working directory.
+
+| Flag | Environment variable | Default / purpose |
+| --- | --- | --- |
+| `--help` | — | Print help |
+| `--pulse` | — | Run once and exit |
+| `--interval` | `INTERVAL` | `5m`; delay between daemon runs |
+| `--page-registry` | `PAGE_REGISTRY_PATH` | `config/page-registry.json` |
+| `--page-name-map` | `PAGE_NAME_MAP_PATH` | `config/path-page-names.json` |
+| `--page-keys` | `PAGE_KEYS` | Empty selects all enabled pages |
+| `--access-profiles` | `ACCESS_PROFILES` | Empty selects unauthenticated, plus authenticated when a cookie is set |
+| `--max-concurrency` | `MAX_CONCURRENCY` | `1` page/profile runs |
+| `--max-asset-concurrency` | `MAX_ASSET_CONCURRENCY` | `4` simultaneous asset requests per page |
+| `--batch-mode` | `BATCH_MODE` | `false`; batch page and recursive bundle work |
+| `--download-roblox-sources` | `DOWNLOAD_ROBLOX_SOURCES` | `false`; fetch listed sources from Roblox |
+| `--change-detection-bundle-links-only` | `CHANGE_DETECTION_BUNDLE_LINKS_ONLY` | `false`; compare filtered script/stylesheet links only |
+| `--max-assets-per-run` | `MAX_ASSETS_PER_RUN` | `100` assets per page/profile; `0` is unlimited |
+| `--max-bundle-references-per-page` | `MAX_BUNDLE_REFERENCES_PER_PAGE` | `100` initial bundle links; `0` is unlimited |
+| `--max-asset-response-bytes` | `MAX_ASSET_RESPONSE_BYTES` | `10485760` (10 MiB) per response; `0` is unlimited |
+| `--max-asset-run-bytes` | `MAX_ASSET_RUN_BYTES` | `52428800` (50 MiB) per page/profile; `0` is unlimited |
+| `--max-committed-memory-bytes` | `MAX_COMMITTED_MEMORY_BYTES` | `0` (disabled); retained asset-buffer budget and best-effort Go runtime limit |
+| `--archive-root` | `ARCHIVE_ROOT` | `archive` |
+| `--archive-layout` | `ARCHIVE_LAYOUT` | `historical`; or `git` for stable paths |
+| `--source-layout` | `SOURCE_LAYOUT` | `default`; or `sources-only` |
+| `--omit-registry-key-from-paths` | `OMIT_REGISTRY_KEY_FROM_PATHS` | `false` |
+| `--git-integration-enabled` | `GIT_INTEGRATION_ENABLED` | `false` |
+| `--git-commit-filter` | `GIT_COMMIT_FILTER` | Empty commits all artifacts except state |
+| `--github-integration-enabled` | `GITHUB_INTEGRATION_ENABLED` | `false`; requires local Git integration |
+| `--github-remote-url` | `GITHUB_REMOTE_URL` | Empty; GitHub HTTPS or SSH remote |
+| `--github-username` | `GITHUB_USERNAME` | Empty; HTTPS authentication |
+| `--github-ssh-key-path` | `GITHUB_SSH_KEY_PATH` | Empty; SSH authentication |
+| `--alert-url-base` | `ALERT_URL_BASE` | Empty; base URL for uploaded-object links in alerts |
+| `--sendgrid-api-key` | `SEND_GRID_API_KEY` | Empty; enables SendGrid configuration |
+| `--sendgrid-from` | `SEND_GRID_FROM` | Required with SendGrid |
+| `--sendgrid-from-email` | `SEND_GRID_FROM_EMAIL` | Required with SendGrid |
+| `--sendgrid-mailing-list` | `SEND_GRID_MAILING_LIST` | Required with SendGrid; comma-separated addresses |
+| `--sns-topic-arn` | `SNS_TOPIC_ARN` | Empty; enables AWS SNS configuration |
+| `--aws-credentials-from-profile` | `AWS_CREDENTIALS_FROM_PROFILE` | `false`; use the AWS profile chain instead of access-key environment variables |
+| `--discord-webhook-uri` | `DISCORD_WEBHOOK_URI` | Empty; Discord webhook |
+| `--discord-alert-role-id` | `DISCORD_ALERT_ROLE_ID` | `0`; role to mention in Discord alerts |
+
+Authentication and some integration credentials are environment-only:
+`ROBLOX_AUTH_COOKIE` supplies the Roblox cookie, `GITHUB_TOKEN` supplies the
+GitHub HTTPS token, and `AWS_ACCESS_KEY` plus `AWS_SECRET_ACCESS_KEY` supply
+AWS credentials when profile-based credentials are disabled. Keep these
+values in a secure secret store rather than command-line arguments. Alert
+providers can be configured, but the current crawl workflow does not emit
+alerts.
 
 ### Cache layout
 
+There is no persistent HTTP response cache or build-ID cache. During a crawl,
+successful asset responses may be shared between compatible page requests;
+that response cache is limited to 1,024 entries and 50 MiB. Previously
+archived bundle content read for conditional-request handling has a separate
+in-memory cache with the same limits. Both caches are discarded when the crawl
+finishes; their 50 MiB limits are independent.
+
+Persistent crawl continuity is stored under `<archive-root>/state/`, including
+the last-success state, validators, and source contributions. These are
+archive state files, not a reusable HTTP response cache. Failed attempts are
+stored under `failures/` (or `.git/archiver-run-failures/` for Git-managed
+archives), and do not advance successful state.
+
 ## Project layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/` | Go module and application entry point |
+| `src/archive/` | Archive layouts, state, publication, and Git/GitHub integration |
+| `src/bundle/` | Bundle discovery and dependency scanning |
+| `src/crawler/` | Page selection, capture orchestration, limits, progress, and summaries |
+| `src/flags/` | CLI flags and environment-variable configuration |
+| `src/http/` | HTTP client setup and redirect policy |
+| `src/html/` | Page HTML parsing and identity/link extraction |
+| `src/registry/` | Page registry and page-name map loading/validation |
+| `src/sourcemap/` | Source-map parsing and source extraction |
+| `src/alerting/` | Optional SNS, SendGrid, and Discord alert adapters |
+| `config/` | Production page registry and path-to-page-name map |
+| `bin/` | Generated debug and release build outputs |
+| `.github/workflows/` | Build, test, and Docker GitHub Actions |
+| `Dockerfile`, `Makefile` | Container image and local build/test targets |
 
 ## License
 

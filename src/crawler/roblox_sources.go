@@ -61,7 +61,10 @@ func captureRobloxSourceFiles(
 	}
 
 	budget.mu.Lock()
-	remainingRequests := max(0, budget.limits.MaxAssetsPerRun-budget.requests)
+	remainingRequests := len(downloads)
+	if budget.limits.MaxAssetsPerRun > 0 {
+		remainingRequests = max(0, budget.limits.MaxAssetsPerRun-budget.requests)
+	}
 	selected := make(map[string]bool, len(downloads))
 	jobs := make([]assetFetchJob, 0, min(remainingRequests, len(downloads)))
 	truncated := false
@@ -74,7 +77,7 @@ func captureRobloxSourceFiles(
 			selected[download.url] = true
 			continue
 		}
-		if remainingRequests <= 0 {
+		if budget.limits.MaxAssetsPerRun > 0 && remainingRequests <= 0 {
 			truncated = true
 			continue
 		}

@@ -73,31 +73,35 @@ type CrawlLimits struct {
 	MaxAssetRunBytes           int64
 	MaxAssetConcurrency        int
 	MaxCommittedMemoryBytes    int64
+	// ZeroMeansUnlimited keeps zero values for the four asset caps instead of applying defaults.
+	ZeroMeansUnlimited bool
 }
 
 func (limits CrawlLimits) resolved() (CrawlLimits, error) {
-	if limits.MaxAssetsPerRun == 0 {
-		limits.MaxAssetsPerRun = maxAssetsPerRun
-	}
-	if limits.MaxBundleReferencesPerPage == 0 {
-		limits.MaxBundleReferencesPerPage = maxBundleReferencesPerPage
-	}
-	if limits.MaxAssetResponseBytes == 0 {
-		limits.MaxAssetResponseBytes = maxAssetResponseBytes
-	}
-	if limits.MaxAssetRunBytes == 0 {
-		limits.MaxAssetRunBytes = maxAssetRunBytes
+	if !limits.ZeroMeansUnlimited {
+		if limits.MaxAssetsPerRun == 0 {
+			limits.MaxAssetsPerRun = maxAssetsPerRun
+		}
+		if limits.MaxBundleReferencesPerPage == 0 {
+			limits.MaxBundleReferencesPerPage = maxBundleReferencesPerPage
+		}
+		if limits.MaxAssetResponseBytes == 0 {
+			limits.MaxAssetResponseBytes = maxAssetResponseBytes
+		}
+		if limits.MaxAssetRunBytes == 0 {
+			limits.MaxAssetRunBytes = maxAssetRunBytes
+		}
 	}
 	if limits.MaxAssetConcurrency == 0 {
 		limits.MaxAssetConcurrency = 4
 	}
-	if limits.MaxAssetsPerRun < 1 || limits.MaxAssetsPerRun == int(^uint(0)>>1) ||
-		limits.MaxBundleReferencesPerPage < 1 ||
+	if limits.MaxAssetsPerRun < 0 || limits.MaxAssetsPerRun == int(^uint(0)>>1) ||
+		limits.MaxBundleReferencesPerPage < 0 ||
 		limits.MaxAssetConcurrency < 1 ||
-		limits.MaxAssetResponseBytes < 1 || limits.MaxAssetResponseBytes == int64(^uint64(0)>>1) ||
-		limits.MaxAssetRunBytes < 1 || limits.MaxAssetRunBytes == int64(^uint64(0)>>1) ||
+		limits.MaxAssetResponseBytes < 0 || limits.MaxAssetResponseBytes == int64(^uint64(0)>>1) ||
+		limits.MaxAssetRunBytes < 0 || limits.MaxAssetRunBytes == int64(^uint64(0)>>1) ||
 		limits.MaxCommittedMemoryBytes < 0 || limits.MaxCommittedMemoryBytes == int64(^uint64(0)>>1) {
-		return CrawlLimits{}, fmt.Errorf("crawl limits must be valid and below their maximum integer values")
+		return CrawlLimits{}, fmt.Errorf("crawl limits must be non-negative and below their maximum integer values")
 	}
 	return limits, nil
 }
@@ -109,6 +113,21 @@ const (
 	maxBundleRecursionDepth    = 8
 	maxBundleReferencesPerPage = 100
 )
+
+func countLimitReached(limit, count int) bool {
+	return limit > 0 && count >= limit
+}
+
+func byteLimitReached(limit, count int64) bool {
+	return limit > 0 && count >= limit
+}
+
+func readWithLimit(reader io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return io.ReadAll(reader)
+	}
+	return io.ReadAll(io.LimitReader(reader, limit+1))
+}
 
 var (
 	cssCommentPattern  = regexp.MustCompile(`(?s)/\*.*?\*/`)
@@ -803,7 +822,7 @@ func prefetchBatchBundles(ctx context.Context, site *registry.Registry, pages []
 			if assetType == "" {
 				assetType = "javascript"
 			}
-			if len(queues[index]) >= limits.MaxAssetsPerRun {
+			if countLimitReached(limits.MaxAssetsPerRun, len(queues[index])) {
 				break
 			}
 			queues[index] = append(queues[index], workItem{pageIndex: index, url: reference.URL, assetType: assetType})
@@ -874,7 +893,7 @@ func prefetchBatchBundles(ctx context.Context, site *registry.Registry, pages []
 					continue
 				}
 				seen[item.pageIndex][resolved] = true
-				if len(seen[item.pageIndex]) > limits.MaxAssetsPerRun {
+				if countLimitReached(limits.MaxAssetsPerRun, len(seen[item.pageIndex])-1) {
 					continue
 				}
 				queues[item.pageIndex] = append(queues[item.pageIndex], workItem{
@@ -1709,7 +1728,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 			queuedItem.referringBundles = mergeStrings(queuedItem.referringBundles, item.referringBundles)
 			return
 		}
-		if len(queue) >= budget.limits.MaxAssetsPerRun {
+		if countLimitReached(budget.limits.MaxAssetsPerRun, len(queue)) {
 			truncated = true
 			return
 		}
@@ -1998,7 +2017,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 			}
 			retrieval, err := site.SourceMapRetrievalURL(resolved)
 			if err != nil || site.ShouldSkipSourceMapURL(retrieval) ||
-				seenMapJobs[retrieval] || len(mapJobs) >= budget.limits.MaxAssetsPerRun {
+				seenMapJobs[retrieval] || countLimitReached(budget.limits.MaxAssetsPerRun, len(mapJobs)) {
 				continue
 			}
 			seenMapJobs[retrieval] = true
@@ -2092,7 +2111,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 
 			result, cached := sourceMapCache[retrievalURL]
 			if !cached {
-				if sourceMapRequests >= budget.limits.MaxAssetsPerRun {
+				if countLimitReached(budget.limits.MaxAssetsPerRun, sourceMapRequests) {
 					result.metadata = archive.SourceMapMetadata{
 						FetchStatus: "skipped", ParseStatus: "not_attempted",
 						Error: "per-run source-map request limit reached",
@@ -2207,11 +2226,11 @@ func decodeInlineSourceMap(rawURL string, limit int64) fetchedResource {
 	if encoded {
 		reader = base64.NewDecoder(base64.StdEncoding, reader)
 	}
-	content, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	content, err := readWithLimit(reader, limit)
 	if err != nil {
 		return resource
 	}
-	if int64(len(content)) > limit {
+	if limit > 0 && int64(len(content)) > limit {
 		resource.Error = "inline source map exceeded the configured size limit"
 		return resource
 	}
@@ -2312,24 +2331,49 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 			budget.cond.Wait()
 			continue
 		}
-		remaining := budget.limits.MaxAssetRunBytes - budget.totalBytes
-		if budget.requests >= budget.limits.MaxAssetsPerRun || remaining <= 0 {
+		if countLimitReached(budget.limits.MaxAssetsPerRun, budget.requests) ||
+			byteLimitReached(budget.limits.MaxAssetRunBytes, budget.totalBytes) {
 			resource := fetchedResource{Status: "skipped", Error: "per-run asset request or byte limit reached"}
 			budget.fetched[assetURL] = resource
 			budget.mu.Unlock()
 			return resource
 		}
+		remaining := int64(^uint64(0) >> 1)
+		if budget.limits.MaxAssetRunBytes > 0 {
+			remaining = budget.limits.MaxAssetRunBytes - budget.totalBytes
+		}
 		available := remaining - budget.reserved
 		if budget.memory == nil {
-			desired := budget.limits.MaxAssetResponseBytes + 1
-			if budget.reserved > 0 && available < desired {
-				budget.cond.Wait()
-				continue
+			if budget.limits.MaxAssetRunBytes == 0 && budget.limits.MaxAssetResponseBytes == 0 {
+				responseLimit = 0
+				reservation = 0
+			} else {
+				if available <= 0 {
+					if budget.reserved > 0 {
+						budget.cond.Wait()
+						continue
+					}
+					resource := fetchedResource{Status: "skipped", Error: "per-run asset byte budget cannot fit a response"}
+					budget.fetched[assetURL] = resource
+					budget.mu.Unlock()
+					return resource
+				}
+				desired := available
+				if budget.limits.MaxAssetResponseBytes > 0 {
+					desired = budget.limits.MaxAssetResponseBytes + 1
+				}
+				if budget.reserved > 0 && available < desired && budget.limits.MaxAssetResponseBytes > 0 {
+					budget.cond.Wait()
+					continue
+				}
+				reservation = min(desired, available)
+				responseLimit = available
+				if budget.limits.MaxAssetResponseBytes > 0 {
+					responseLimit = min(responseLimit, budget.limits.MaxAssetResponseBytes)
+				}
 			}
-			reservation = min(desired, available)
-			responseLimit = min(budget.limits.MaxAssetResponseBytes, available)
 		} else {
-			if available < 2 {
+			if budget.limits.MaxAssetRunBytes > 0 && available < 2 {
 				if budget.reserved > 0 {
 					budget.cond.Wait()
 					continue
@@ -2350,7 +2394,13 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 				budget.mu.Unlock()
 				return resource
 			}
-			responseLimit = min(budget.limits.MaxAssetResponseBytes, available-1, pageAvailable-1)
+			responseLimit = pageAvailable - 1
+			if budget.limits.MaxAssetResponseBytes > 0 {
+				responseLimit = min(responseLimit, budget.limits.MaxAssetResponseBytes)
+			}
+			if budget.limits.MaxAssetRunBytes > 0 {
+				responseLimit = min(responseLimit, available-1)
+			}
 			reservation = responseLimit + 1
 		}
 		budget.reserved += reservation
@@ -2480,14 +2530,14 @@ func fetchAssetHTTP(ctx context.Context, site *registry.Registry, page registry.
 		}
 		return resource, 0
 	}
-	content, readErr := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
+	content, readErr := readWithLimit(response.Body, responseLimit)
 	bytesRead := int64(len(content))
 	if readErr != nil {
 		resource.Status = "failed"
 		resource.Error = "asset response could not be read"
 		return resource, bytesRead
 	}
-	if int64(len(content)) > responseLimit {
+	if responseLimit > 0 && int64(len(content)) > responseLimit {
 		resource.Status = "failed"
 		resource.Error = "asset response exceeded the configured size limit"
 		return resource, bytesRead
@@ -2558,7 +2608,7 @@ func readPreviousBundleContentWithMemory(ctx context.Context, root string, state
 		return nil, fmt.Errorf("stat previous bundle: %w", err)
 	}
 	size := info.Size()
-	if size > responseLimit {
+	if responseLimit > 0 && size > responseLimit {
 		return nil, fmt.Errorf("previous bundle exceeds the asset response limit")
 	}
 	if memory != nil {
@@ -2578,11 +2628,11 @@ func readPreviousBundleContentWithMemory(ctx context.Context, root string, state
 			memory.commit(size, 0)
 		}
 	}()
-	content, err := io.ReadAll(io.LimitReader(file, responseLimit+1))
+	content, err := readWithLimit(file, responseLimit)
 	if err != nil {
 		return nil, fmt.Errorf("read previous bundle: %w", err)
 	}
-	if int64(len(content)) > responseLimit {
+	if responseLimit > 0 && int64(len(content)) > responseLimit {
 		return nil, fmt.Errorf("previous bundle exceeds the asset response limit")
 	}
 	digest := sha256.Sum256(content)
@@ -2692,7 +2742,8 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 		}
 		resource, exists := budget.fetched[assetURL]
 		if !exists {
-			if budget.requests >= budget.limits.MaxAssetsPerRun || budget.totalBytes >= budget.limits.MaxAssetRunBytes {
+			if countLimitReached(budget.limits.MaxAssetsPerRun, budget.requests) ||
+				byteLimitReached(budget.limits.MaxAssetRunBytes, budget.totalBytes) {
 				truncated = true
 				assets = append(assets, archive.MiscAsset{
 					URL: assetURL, Kind: reference.kind, Status: "skipped",
@@ -2719,7 +2770,7 @@ func captureMiscAssets(ctx context.Context, site *registry.Registry, page regist
 				if _, exists := queued[key]; exists {
 					continue
 				}
-				if len(queue) >= budget.limits.MaxAssetsPerRun {
+				if countLimitReached(budget.limits.MaxAssetsPerRun, len(queue)) {
 					truncated = true
 					continue
 				}
@@ -2743,7 +2794,7 @@ func discoverMiscAssetReferences(document *gohtml.Node, pageURL *url.URL, limit 
 			if _, exists := seen[key]; exists {
 				return
 			}
-			if len(references) >= limit {
+			if countLimitReached(limit, len(references)) {
 				truncated = true
 				return
 			}
@@ -2752,8 +2803,12 @@ func discoverMiscAssetReferences(document *gohtml.Node, pageURL *url.URL, limit 
 		}
 	}
 	addSrcset := func(value, kind string) {
-		urls := parseSrcset(value, limit+1)
-		if len(urls) > limit {
+		srcsetLimit := 0
+		if limit > 0 {
+			srcsetLimit = limit + 1
+		}
+		urls := parseSrcset(value, srcsetLimit)
+		if limit > 0 && len(urls) > limit {
 			truncated = true
 		}
 		for _, rawURL := range urls {
@@ -2828,7 +2883,7 @@ func parseSrcset(value string, limit int) []string {
 		candidate = strings.TrimRight(candidate, ",")
 		if candidate != "" && !strings.HasPrefix(strings.ToLower(candidate), "data:") {
 			urls = append(urls, candidate)
-			if len(urls) >= limit {
+			if limit > 0 && len(urls) >= limit {
 				break
 			}
 		}
@@ -2846,8 +2901,12 @@ func parseSrcset(value string, limit int) []string {
 
 func cssImageURLs(content string, limit int) ([]string, bool) {
 	content = cssCommentPattern.ReplaceAllString(content, "")
-	matches := cssURLPattern.FindAllStringSubmatch(content, limit+1)
-	truncated := len(matches) > limit
+	matchLimit := -1
+	if limit > 0 {
+		matchLimit = limit + 1
+	}
+	matches := cssURLPattern.FindAllStringSubmatch(content, matchLimit)
+	truncated := limit > 0 && len(matches) > limit
 	if truncated {
 		matches = matches[:limit]
 	}

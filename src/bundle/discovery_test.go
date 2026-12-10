@@ -73,6 +73,11 @@ func TestDiscoverRespectsReferenceLimit(t *testing.T) {
 	if len(got) != 2 || !truncated {
 		t.Fatalf("Discover() returned %d references, truncated=%t; want two and truncated", len(got), truncated)
 	}
+
+	got, truncated = Discover(document, 0)
+	if len(got) != 3 || truncated {
+		t.Fatalf("Discover() with no limit returned %d references, truncated=%t; want three complete references", len(got), truncated)
+	}
 }
 
 func TestScanJavaScriptFindsNestedBundlesAndSourceMaps(t *testing.T) {
@@ -120,6 +125,10 @@ func TestScanJavaScriptIgnoresModuleKeysAndNonURLFragments(t *testing.T) {
 	if full.Truncated || strings.Join(full.Bundles, ",") != "/workers/render.mjs,./local.js,chunk.js,../other.js" {
 		t.Fatalf("nested bundle refs = %#v; want only actual URL references", full)
 	}
+	unlimited := ScanJavaScript(content, 0)
+	if unlimited.Truncated || strings.Join(unlimited.Bundles, ",") != strings.Join(full.Bundles, ",") {
+		t.Fatalf("unlimited nested bundle refs = %#v; want %#v", unlimited, full.Bundles)
+	}
 	if strings.Join(full.SourceMaps, ",") != "app.js.map" {
 		t.Fatalf("source-map refs = %#v", full.SourceMaps)
 	}
@@ -159,5 +168,10 @@ func TestScanCSSFindsImportsAndSourceMaps(t *testing.T) {
 	if got.Truncated || strings.Join(got.Imports, ",") != "./base.css,../theme.css" ||
 		strings.Join(got.SourceMaps, ",") != "maps/site.css.map" {
 		t.Fatalf("CSS references = %#v", got)
+	}
+	unlimited := ScanCSS(content, 0)
+	if unlimited.Truncated || strings.Join(unlimited.Imports, ",") != strings.Join(got.Imports, ",") ||
+		strings.Join(unlimited.SourceMaps, ",") != strings.Join(got.SourceMaps, ",") {
+		t.Fatalf("unlimited CSS references = %#v; want %#v", unlimited, got)
 	}
 }

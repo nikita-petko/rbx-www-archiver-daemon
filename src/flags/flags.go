@@ -43,16 +43,16 @@ var (
 	ChangeDetectionBundleLinksOnly = flag.Bool("change-detection-bundle-links-only", false, "Detect page changes only from filtered script and stylesheet bundle links. (environment variable: CHANGE_DETECTION_BUNDLE_LINKS_ONLY)")
 
 	// MaxAssetsPerRun bounds unique asset requests and recursive discovery.
-	MaxAssetsPerRun = flag.Int("max-assets-per-run", 100, "Maximum asset requests and discovered assets per page run. (environment variable: MAX_ASSETS_PER_RUN)")
+	MaxAssetsPerRun = flag.Int("max-assets-per-run", 100, "Maximum asset requests and discovered assets per page run; 0 is unlimited. (environment variable: MAX_ASSETS_PER_RUN)")
 
 	// MaxBundleReferencesPerPage bounds initial HTML bundle discovery.
-	MaxBundleReferencesPerPage = flag.Int("max-bundle-references-per-page", 100, "Maximum initial bundle references per page. (environment variable: MAX_BUNDLE_REFERENCES_PER_PAGE)")
+	MaxBundleReferencesPerPage = flag.Int("max-bundle-references-per-page", 100, "Maximum initial bundle references per page; 0 is unlimited. (environment variable: MAX_BUNDLE_REFERENCES_PER_PAGE)")
 
 	// MaxAssetResponseBytes bounds each asset response.
-	MaxAssetResponseBytes = flag.Int64("max-asset-response-bytes", 10<<20, "Maximum bytes per asset response. (environment variable: MAX_ASSET_RESPONSE_BYTES)")
+	MaxAssetResponseBytes = flag.Int64("max-asset-response-bytes", 10<<20, "Maximum bytes per asset response; 0 is unlimited. (environment variable: MAX_ASSET_RESPONSE_BYTES)")
 
 	// MaxAssetRunBytes bounds asset response bytes per page run.
-	MaxAssetRunBytes = flag.Int64("max-asset-run-bytes", 50<<20, "Maximum total asset response bytes per page run. (environment variable: MAX_ASSET_RUN_BYTES)")
+	MaxAssetRunBytes = flag.Int64("max-asset-run-bytes", 50<<20, "Maximum total asset response bytes per page run; 0 is unlimited. (environment variable: MAX_ASSET_RUN_BYTES)")
 
 	// MaxCommittedMemoryBytes bounds retained asset buffers and sets a best-effort Go runtime memory limit.
 	MaxCommittedMemoryBytes = flag.Int64("max-committed-memory-bytes", 0, "Maximum retained asset-buffer bytes and best-effort Go runtime memory limit; 0 disables. (environment variable: MAX_COMMITTED_MEMORY_BYTES)")

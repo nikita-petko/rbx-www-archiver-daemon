@@ -2442,21 +2442,25 @@ func TestRunPageCapturesCSSImportsAndSourceMaps(t *testing.T) {
 	if len(metadata.BundleReferences) != 1 || metadata.BundleReferences[0].AssetType != "css" {
 		t.Fatalf("stylesheet reference metadata = %#v", metadata.BundleReferences)
 	}
-	for index, wantURL := range []string{"/site.css", "/nested.css"} {
-		bundle := metadata.Bundles[index]
+	for _, wantURL := range []string{"/site.css", "/nested.css"} {
+		bundle, ok := findBundleByURL(metadata.Bundles, server.URL+wantURL)
+		if !ok {
+			t.Fatalf("CSS bundle %q is missing from %#v", wantURL, metadata.Bundles)
+		}
 		if bundle.AssetType != "css" || bundle.FetchStatus != "archived" ||
 			!strings.HasSuffix(bundle.ArchivePath, "bundle.css") ||
-			!strings.HasSuffix(bundle.URL, wantURL) {
-			t.Fatalf("CSS bundle %d = %#v", index, bundle)
+			bundle.URL != server.URL+wantURL {
+			t.Fatalf("CSS bundle %q = %#v", wantURL, bundle)
 		}
 		if _, err := os.Stat(filepath.Join(archiveRoot, filepath.FromSlash(bundle.ArchivePath))); err != nil {
 			t.Fatalf("CSS bundle file missing: %v", err)
 		}
 	}
-	if len(metadata.Bundles[0].SourceMaps) != 1 ||
-		metadata.Bundles[0].SourceMaps[0].FetchStatus != "archived" ||
-		metadata.Bundles[0].SourceMaps[0].ParseStatus != "parsed" {
-		t.Fatalf("CSS source map metadata = %#v", metadata.Bundles[0].SourceMaps)
+	siteCSS, ok := findBundleByURL(metadata.Bundles, server.URL+"/site.css")
+	if !ok || len(siteCSS.SourceMaps) != 1 ||
+		siteCSS.SourceMaps[0].FetchStatus != "archived" ||
+		siteCSS.SourceMaps[0].ParseStatus != "parsed" {
+		t.Fatalf("CSS source map metadata = %#v", siteCSS.SourceMaps)
 	}
 	requestMu.Lock()
 	defer requestMu.Unlock()
@@ -2623,6 +2627,7 @@ func TestRunPageHonorsConfiguredCrawlLimits(t *testing.T) {
 		{"requests limited", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 5}, true, 3},
 		{"response size limited", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetResponseBytes: 5}, true, 3},
 		{"run size limited", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetRunBytes: 5}, true, 3},
+		{"zero limits are unlimited", CrawlLimits{ZeroMeansUnlimited: true}, false, 3},
 		{"sufficient bounds", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetResponseBytes: 1024, MaxAssetRunBytes: 1024}, false, 3},
 		{"committed memory cap", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetRunBytes: 1024, MaxCommittedMemoryBytes: 4 << 20}, false, 3},
 	} {
@@ -2656,6 +2661,48 @@ func TestRunPageHonorsConfiguredCrawlLimits(t *testing.T) {
 		Limits: CrawlLimits{MaxCommittedMemoryBytes: -1},
 	}); err == nil {
 		t.Fatal("negative committed-memory limit should be rejected")
+	}
+}
+
+func TestZeroAssetLimitsRemainUnlimitedDuringFetch(t *testing.T) {
+	const assetBody = "unbounded asset response"
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte(assetBody))
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	limits, err := (CrawlLimits{MaxAssetConcurrency: 1, ZeroMeansUnlimited: true}).resolved()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limits.MaxAssetsPerRun != 0 || limits.MaxBundleReferencesPerPage != 0 ||
+		limits.MaxAssetResponseBytes != 0 || limits.MaxAssetRunBytes != 0 {
+		t.Fatalf("zero crawl limits resolved to %#v; want unlimited limits preserved", limits)
+	}
+	if countLimitReached(0, 1000) || byteLimitReached(0, 1<<40) {
+		t.Fatal("zero limits should not be reached")
+	}
+	if content, err := readWithLimit(strings.NewReader(assetBody), 0); err != nil || string(content) != assetBody {
+		t.Fatalf("readWithLimit(..., 0) = %q, %v; want full response", content, err)
+	}
+
+	pageURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := newAssetCaptureBudget(limits)
+	budget.requests = maxAssetsPerRun
+	budget.totalBytes = maxAssetRunBytes
+	resource := fetchAsset(context.Background(), site, page, pageURL, nil, server.URL+"/asset", budget, nil)
+	if resource.Status != "archived" || string(resource.Content) != assetBody {
+		t.Fatalf("fetchAsset() = %#v; want full unlimited response", resource)
+	}
+	if requests.Load() != 1 || budget.requests != maxAssetsPerRun+1 ||
+		budget.totalBytes != maxAssetRunBytes+int64(len(assetBody)) {
+		t.Fatalf("asset budget requests=%d, bytes=%d; want request and byte limits exceeded", budget.requests, budget.totalBytes)
 	}
 }
 
