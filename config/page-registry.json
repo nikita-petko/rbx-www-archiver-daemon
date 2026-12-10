@@ -12,6 +12,9 @@
       "to": "js.rbxcdn.com"
     }
   ],
+  "skip_source_map_hosts": [
+    "internal-assets.rbxcdn.com"
+  ],
   "pages": [
     {
       "key": "landing",

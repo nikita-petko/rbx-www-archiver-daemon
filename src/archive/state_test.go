@@ -133,6 +133,31 @@ func TestPageStateIncludesSourceMapDigestsInAssetChanges(t *testing.T) {
 	}
 }
 
+func TestPageStateTreatsConfiguredSkippedSourceMapsAsComplete(t *testing.T) {
+	first := PageMetadata{
+		CrawlID: "run-1", RegistryKey: "home", AccessProfile: "unauthenticated",
+		BundleCaptureStatus: "complete",
+		Bundles: []BundleMetadata{{
+			URL: "https://example.test/app.js", FetchStatus: "archived", SHA256: "bundle-v1",
+			SourceMapStatus: "complete",
+			SourceMaps: []SourceMapMetadata{{
+				URL:         "https://internal-assets.rbxcdn.com/app.js.map",
+				FetchStatus: "skipped", ParseStatus: "not_attempted", SkipReason: "configured_host",
+			}},
+		}},
+	}
+	_, previous := ComparePage(nil, first, []byte("<html></html>"))
+	if previous.AssetSetSHA256 == "" {
+		t.Fatal("configured source-map skip prevented the asset-set baseline")
+	}
+	second := first
+	second.CrawlID = "run-2"
+	signals, _ := ComparePage(&previous, second, []byte("<html></html>"))
+	if !isFalse(signals.AssetSetChanged) || !isFalse(signals.Changed) {
+		t.Fatalf("unchanged configured source-map skip signals = %#v", signals)
+	}
+}
+
 func TestPageChangeComparisonIgnoresAssetMetadataOrdering(t *testing.T) {
 	first := PageMetadata{
 		CrawlID: "one", RegistryKey: "home", AccessProfile: "unauthenticated", BundleCaptureStatus: "complete",

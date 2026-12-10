@@ -1187,7 +1187,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		}
 		for _, rawMapURL := range references {
 			resolved, err := normalizeBundleURL(baseURL, rawMapURL)
-			if err != nil || !site.AllowsAssetURL(resolved) {
+			if err != nil || site.ShouldSkipSourceMapURL(resolved) || !site.AllowsAssetURL(resolved) {
 				continue
 			}
 			parsed, _ := url.Parse(resolved)
@@ -1195,7 +1195,8 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				continue
 			}
 			retrieval, err := site.SourceMapRetrievalURL(resolved)
-			if err != nil || seenMapJobs[retrieval] || len(mapJobs) >= budget.limits.MaxAssetsPerRun {
+			if err != nil || site.ShouldSkipSourceMapURL(retrieval) ||
+				seenMapJobs[retrieval] || len(mapJobs) >= budget.limits.MaxAssetsPerRun {
 				continue
 			}
 			seenMapJobs[retrieval] = true
@@ -1246,6 +1247,10 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				continue
 			}
 			seenMaps[resolvedMapURL] = struct{}{}
+			if !inline && site.ShouldSkipSourceMapURL(resolvedMapURL) {
+				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, configuredSkippedSourceMap(resolvedMapURL, ""))
+				continue
+			}
 			if !inline && !site.AllowsAssetURL(resolvedMapURL) {
 				bundleMapsComplete = false
 				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
@@ -1274,6 +1279,10 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 					})
 					continue
 				}
+			}
+			if !inline && site.ShouldSkipSourceMapURL(retrievalURL) {
+				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, configuredSkippedSourceMap(resolvedMapURL, retrievalURL))
+				continue
 			}
 			if retrievalURL != resolvedMapURL && bool(glog.V(52)) {
 				glog.Infof("Source map mapping original_%s retrieval_%s", crawlerhttp.DescribeTarget(resolvedMapURL), crawlerhttp.DescribeTarget(retrievalURL))
@@ -1351,6 +1360,17 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		}
 	}
 	return bundles, recoveredSources, truncated
+}
+
+func configuredSkippedSourceMap(sourceMapURL, retrievalURL string) archive.SourceMapMetadata {
+	metadata := archive.SourceMapMetadata{
+		URL: sourceMapURL, FetchStatus: "skipped", ParseStatus: "not_attempted",
+		SkipReason: "configured_host", Error: "source-map hostname is configured in skip_source_map_hosts",
+	}
+	if retrievalURL != "" && retrievalURL != sourceMapURL {
+		metadata.RetrievalURL = retrievalURL
+	}
+	return metadata
 }
 
 func decodeInlineSourceMap(rawURL string, limit int64) fetchedResource {

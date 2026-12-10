@@ -206,7 +206,7 @@ func TestCrawlSummaryLogging(t *testing.T) {
 			`Page response: "second" (profile="unauthenticated"; HTTP 200)`,
 			"Snapshots:    2 published | 0 incomplete", "Changes:      2 initial",
 			"Bundles:      2 references | 2 observed | 2 available",
-			"Source maps:  2 observed | 2 parsed | 0 unparsed | 2 source observations",
+			"Source maps:  2 observed | 2 parsed | 0 skipped | 0 unparsed | 2 source observations",
 			fmt.Sprintf("Asset I/O:    2 fetches | %d B read", len(script)+len(sourceMap)),
 			"batch cache hits", "batch in-flight joins",
 			fmt.Sprintf("Page budgets: 4 requests | %d B accounted", 2*(len(script)+len(sourceMap))),
@@ -214,7 +214,7 @@ func TestCrawlSummaryLogging(t *testing.T) {
 			"Source trees: 2 built | 0 reused (complete captures prepared)",
 			"Timing:", "publication wait", "Git checks", "source comparison", "commit/state", "sum of page durations",
 		}, 2, 0},
-		{"failure", []string{"Result:       failed", "2 selected | 2 started | 0 succeeded | 2 failed | 0 canceled | 0 not started", `Page response: "test-page" (profile="unauthenticated"; HTTP 200)`, `Page response: "second" (profile="unauthenticated"; HTTP 403)`, "1 2xx | 0 3xx | 1 4xx", "Snapshots:    1 published | 1 incomplete", "Source maps:  1 observed | 0 parsed | 1 unparsed"}, 2, 0},
+		{"failure", []string{"Result:       failed", "2 selected | 2 started | 0 succeeded | 2 failed | 0 canceled | 0 not started", `Page response: "test-page" (profile="unauthenticated"; HTTP 200)`, `Page response: "second" (profile="unauthenticated"; HTTP 403)`, "1 2xx | 0 3xx | 1 4xx", "Snapshots:    1 published | 1 incomplete", "Source maps:  1 observed | 0 parsed | 0 skipped | 1 unparsed"}, 2, 0},
 		{"canceled", []string{"Result:       canceled", "2 selected | 1 started | 0 succeeded | 0 failed | 1 canceled | 1 not started", `Page request failed: "test-page" (profile="unauthenticated"; no HTTP response)`}, 0, 1},
 		{"single", []string{"Result:       success", "1 selected | 1 started | 1 succeeded | 0 failed | 0 canceled | 0 not started", "Asset I/O:    2 fetches"}, 1, 0},
 		{"failure-record", []string{"Result:       failed", "1 selected | 1 started | 0 succeeded | 1 failed", "1 failure record write failures"}, 0, 0},
@@ -1285,6 +1285,74 @@ func TestGitLayoutRemovesObsoletePageAndAssets(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "pages", "Home", "unauthenticated", "test-page", "page.html")); err != nil {
 		t.Fatalf("new page missing: %v", err)
+	}
+}
+
+func TestRunPageSkipsConfiguredSourceMapHost(t *testing.T) {
+	var mapRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><page-meta data-internal-page-name="Home"></page-meta><script src="/app.js"></script></head></html>`))
+		case "/app.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte("//# sourceMappingURL=/app.js.map\n"))
+		case "/app.js.map":
+			mapRequests.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	parsed, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := registry.Page{
+		Key: "test-page", URL: server.URL, AccessProfile: registry.Unauthenticated,
+		ExpectedControlPageName: "Home",
+	}
+	site, err := registry.New(registry.Definition{
+		AllowedPageDomains:  []string{parsed.Hostname()},
+		AllowedAssetDomains: []string{parsed.Hostname()},
+		SkipSourceMapHosts:  []string{parsed.Hostname()},
+		Pages:               testPageDefinitions([]registry.Page{page}),
+	}, registry.PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := RunPageWithOptions(context.Background(), site, page, root, RunOptions{
+		LayoutMode:   archive.LayoutGit,
+		SourceLayout: archive.SourceLayoutSourcesOnly,
+	}); err != nil {
+		t.Fatalf("run with a configured source-map skip failed: %v", err)
+	}
+	if mapRequests.Load() != 0 {
+		t.Fatalf("source-map request count = %d; want none", mapRequests.Load())
+	}
+	metadataPath := filepath.Join(root, "pages", "Home", page.AccessProfile, page.Key, "metadata.json")
+	data, err := os.ReadFile(metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metadata archive.PageMetadata
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata.SourceTreeStatus != "empty" || len(metadata.Bundles) != 1 || len(metadata.Bundles[0].SourceMaps) != 1 {
+		t.Fatalf("page capture metadata = %#v", metadata)
+	}
+	sourceMap := metadata.Bundles[0].SourceMaps[0]
+	if sourceMap.FetchStatus != "skipped" || sourceMap.SkipReason != "configured_host" ||
+		!strings.Contains(sourceMap.Error, "skip_source_map_hosts") {
+		t.Fatalf("source-map skip metadata = %#v", sourceMap)
+	}
+	state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil || state == nil {
+		t.Fatalf("page state after skipped source map = %#v, %v", state, err)
 	}
 }
 

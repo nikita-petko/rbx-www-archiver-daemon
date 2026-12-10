@@ -23,6 +23,7 @@ type Definition struct {
 	AllowedPageDomains    []string               `json:"allowed_page_domains"`
 	AllowedAssetDomains   []string               `json:"allowed_asset_domains"`
 	SourceMapHostMappings []SourceMapHostMapping `json:"source_map_host_mappings,omitempty"`
+	SkipSourceMapHosts    []string               `json:"skip_source_map_hosts,omitempty"`
 	Pages                 []PageDefinition       `json:"pages"`
 }
 
@@ -73,6 +74,7 @@ type Registry struct {
 	allowedPageDomains  map[string]struct{}
 	allowedAssetDomains map[string]struct{}
 	sourceMapHosts      map[string]string
+	skipSourceMapHosts  map[string]struct{}
 	expectedPageNames   map[string]string
 }
 
@@ -95,6 +97,7 @@ func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 		allowedPageDomains:  make(map[string]struct{}, len(definition.AllowedPageDomains)),
 		allowedAssetDomains: make(map[string]struct{}, len(definition.AllowedAssetDomains)),
 		sourceMapHosts:      make(map[string]string, len(definition.SourceMapHostMappings)),
+		skipSourceMapHosts:  make(map[string]struct{}, len(definition.SkipSourceMapHosts)),
 		expectedPageNames:   make(map[string]string, len(pageNames.Entries)),
 	}
 
@@ -104,6 +107,9 @@ func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 	}
 	if registry.allowedAssetDomains, err = parseDomains(definition.AllowedAssetDomains); err != nil {
 		return nil, fmt.Errorf("invalid asset-domain allowlist: %w", err)
+	}
+	if registry.skipSourceMapHosts, err = parseDomains(definition.SkipSourceMapHosts); err != nil {
+		return nil, fmt.Errorf("invalid source-map skip hosts: %w", err)
 	}
 	for _, mapping := range definition.SourceMapHostMappings {
 		from, err := normalizeDomain(mapping.From)
@@ -313,6 +319,21 @@ func (r *Registry) AllowsPageURL(rawURL string) bool {
 
 func (r *Registry) AllowsAssetURL(rawURL string) bool {
 	return allowedURLHost(rawURL, r.allowedAssetDomains)
+}
+
+func (r *Registry) ShouldSkipSourceMapURL(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Hostname() == "" {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if net.ParseIP(host) == nil {
+		host, err = normalizeDomain(host)
+		if err != nil {
+			return false
+		}
+	}
+	return allowedDomainHost(host, r.skipSourceMapHosts)
 }
 
 func (r *Registry) SourceMapRetrievalURL(rawURL string) (string, error) {

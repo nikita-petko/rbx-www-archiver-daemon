@@ -250,6 +250,9 @@ func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
 		}
 		assets = append(assets, assetDigestInput{URL: bundle.URL, Kind: "javascript-bundle", SHA256: digest})
 		for _, sourceMap := range bundle.SourceMaps {
+			if sourceMap.FetchStatus == "skipped" && sourceMap.SkipReason == "configured_host" {
+				continue
+			}
 			if sourceMap.FetchStatus != "archived" || sourceMap.ParseStatus != "parsed" {
 				return "", false
 			}

@@ -184,6 +184,11 @@ preserving path and query. Both hosts must be allowlisted; mappings apply only
 to HTTPS source-map references, not bundles or other assets. Metadata retains
 the original URL and the retrieval URL. A denied retrieval is recorded as a
 failure; the crawler does not switch endpoints to bypass the denial.
+The registry's `skip_source_map_hosts` list accepts exact or wildcard
+hostnames. Matching source maps are recorded as intentionally skipped without
+requesting them; this does not skip the page or its bundles and does not make
+the crawl incomplete. The production registry skips
+`internal-assets.rbxcdn.com`.
 
 Failed attempts are recorded as JSON under `failures/`; with a Git-managed
 archive, these records are kept in `.git/archiver-run-failures/`. They never

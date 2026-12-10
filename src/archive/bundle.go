@@ -48,6 +48,7 @@ type SourceMapMetadata struct {
 	ParseStatus    string `json:"parse_status"`
 	SourceCount    int    `json:"source_count,omitempty"`
 	Error          string `json:"error,omitempty"`
+	SkipReason     string `json:"skip_reason,omitempty"`
 	ArchivePath    string `json:"archive_path,omitempty"`
 	Content        []byte `json:"-"`
 }

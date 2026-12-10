@@ -19,7 +19,7 @@ type pageRunStats struct {
 	httpStatus                                                                                           int
 	pageBytes, assetBytes, bundleBytes, mapBytes, sourceBytes, miscBytes                                 int64
 	assetRequests, references, bundles, bundleAvailable, bundleNotModified, bundleExcluded, bundleFailed int
-	maps, mapsParsed, sources, miscAssets, miscAvailable, miscExcluded, miscFailed                       int
+	maps, mapsParsed, mapsSkipped, sources, miscAssets, miscAvailable, miscExcluded, miscFailed          int
 	identity                                                                                             string
 	discoveryTruncated, bundleTruncated, miscTruncated                                                   bool
 	changes                                                                                              *archive.PageChangeSignals
@@ -58,6 +58,9 @@ func (stats *pageRunStats) capture(metadata archive.PageMetadata, sources []arch
 			stats.mapBytes += int64(len(sourceMap.Content))
 			if sourceMap.ParseStatus == "parsed" {
 				stats.mapsParsed++
+			}
+			if sourceMap.SkipReason == "configured_host" {
+				stats.mapsSkipped++
 			}
 		}
 	}
@@ -101,7 +104,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 	var initial, changed, unchanged, unknown int
 	var pageBytes, assetBytes, bundleBytes, mapBytes, sourceBytes, miscBytes int64
 	var requests, references, bundles, bundleAvailable, bundleNotModified, bundleExcluded, bundleFailed int
-	var maps, mapsParsed, sources, miscAssets, miscAvailable, miscExcluded, miscFailed int
+	var maps, mapsParsed, mapsSkipped, sources, miscAssets, miscAvailable, miscExcluded, miscFailed int
 	var sourceTreesPrepared, sourceTreesReused int
 	var pageReadTime, captureTime, publicationWaitTime, prepareTime, gitCheckTime, sourceCompareTime time.Duration
 	var publishTime, commitStateTime, syncTime, cleanupTime time.Duration
@@ -219,6 +222,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		bundleFailed += stat.bundleFailed
 		maps += stat.maps
 		mapsParsed += stat.mapsParsed
+		mapsSkipped += stat.mapsSkipped
 		sources += stat.sources
 		miscAssets += stat.miscAssets
 		miscAvailable += stat.miscAvailable
@@ -278,7 +282,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		"  Changes:      %d initial | %d changed | %d unchanged | %d unknown\n"+
 		"\n"+
 		"  Bundles:      %d references | %d observed | %d available (%d not modified) | %d excluded | %d failed\n"+
-		"  Source maps:  %d observed | %d parsed | %d unparsed | %d source observations\n"+
+		"  Source maps:  %d observed | %d parsed | %d skipped | %d unparsed | %d source observations\n"+
 		"  Misc assets:  %d observed | %d available | %d excluded | %d failed\n"+
 		"  Truncated:    %d discovery | %d bundle capture | %d misc capture (pages)\n"+
 		"  Asset I/O:    %d fetches | %s read | %d batch cache hits | %d batch in-flight joins\n"+
@@ -296,7 +300,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		responses, http2xx, http3xx, http4xx, http5xx, httpOther, control, variant, observed, misc,
 		snapshots, incomplete, initial, changed, unchanged, unknown,
 		references, bundles, bundleAvailable, bundleNotModified, bundleExcluded, bundleFailed,
-		maps, mapsParsed, maps-mapsParsed, sources, miscAssets, miscAvailable, miscExcluded, miscFailed,
+		maps, mapsParsed, mapsSkipped, maps-mapsParsed-mapsSkipped, sources, miscAssets, miscAvailable, miscExcluded, miscFailed,
 		discoveryTruncated, bundleTruncated, miscTruncated, fetches, formatBytes(readBytes), hits, joined,
 		requests, formatBytes(assetBytes), formatBytes(pageBytes), formatBytes(bundleBytes),
 		formatBytes(mapBytes), formatBytes(sourceBytes), formatBytes(miscBytes),

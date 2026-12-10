@@ -12,6 +12,10 @@ func TestProductionConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !site.ShouldSkipSourceMapURL("https://internal-assets.rbxcdn.com/a.js.map") ||
+		site.ShouldSkipSourceMapURL("https://js.rbxcdn.com/a.js.map") {
+		t.Fatal("production source-map skip hosts are not configured as expected")
+	}
 
 	type target struct {
 		key, route, name string
@@ -244,6 +248,34 @@ func TestSourceMapHostMappings(t *testing.T) {
 	definition.SourceMapHostMappings = append(definition.SourceMapHostMappings, definition.SourceMapHostMappings[0])
 	if _, err := New(definition, PageNameMap{}); err == nil {
 		t.Error("New() accepted duplicate source-map mappings")
+	}
+}
+
+func TestSkipSourceMapHosts(t *testing.T) {
+	site, err := New(Definition{
+		AllowedAssetDomains: []string{"*"},
+		SkipSourceMapHosts:  []string{"internal-assets.rbxcdn.com", "*.blocked.example.test"},
+	}, PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		url  string
+		want bool
+	}{
+		{"https://internal-assets.rbxcdn.com/app.js.map", true},
+		{"https://INTERNAL-ASSETS.RBXCDN.COM./app.js.map", true},
+		{"https://chunks.blocked.example.test/app.js.map", true},
+		{"https://blocked.example.test/app.js.map", false},
+		{"https://js.rbxcdn.com/app.js.map", false},
+		{"data:application/json;base64,e30=", false},
+	} {
+		if got := site.ShouldSkipSourceMapURL(test.url); got != test.want {
+			t.Errorf("ShouldSkipSourceMapURL(%q) = %t; want %t", test.url, got, test.want)
+		}
+	}
+	if _, err := New(Definition{SkipSourceMapHosts: []string{"https://internal-assets.rbxcdn.com"}}, PageNameMap{}); err == nil {
+		t.Error("New() accepted a URL instead of a source-map hostname")
 	}
 }
 
