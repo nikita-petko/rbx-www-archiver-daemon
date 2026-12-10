@@ -225,6 +225,9 @@ collisions; file/directory conflicts also require a suffixed filename. In Git
 layout, an identical combined tree is reused instead of rewritten for each page.
 Sources are still combined from the latest successful contribution of each page/profile,
 not every historical crawl, and provenance remains in the contribution state.
+Temporary staged bundle, source-map, page, metadata, source, and combined-source files
+are written without per-file fsync barriers; successful state and failure records retain
+their explicit fsync protection.
 
 Incomplete runs do not update successful state or the combined source tree;
 Git-layout incomplete artifacts are written under `failures/artifacts/`.

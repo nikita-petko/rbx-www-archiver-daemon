@@ -168,7 +168,7 @@ func WritePage(root string, metadata PageMetadata, rawHTML []byte, assets ...Mis
 		defer os.RemoveAll(assetsStaging)
 	}
 
-	if err := writeSyncedFile(filepath.Join(staging, "page.html"), rawHTML); err != nil {
+	if err := writeStagedFile(filepath.Join(staging, "page.html"), rawHTML); err != nil {
 		return "", fmt.Errorf("write raw page HTML: %w", err)
 	}
 	for i := range metadata.MiscAssets {
@@ -188,7 +188,7 @@ func WritePage(root string, metadata PageMetadata, rawHTML []byte, assets ...Mis
 			assetFile,
 		))
 		assetPath := filepath.Join(assetsStaging, assetFile)
-		if err := writeSyncedFile(assetPath, asset.Content); err != nil {
+		if err := writeStagedFile(assetPath, asset.Content); err != nil {
 			return "", fmt.Errorf("write misc asset: %w", err)
 		}
 	}
@@ -197,7 +197,7 @@ func WritePage(root string, metadata PageMetadata, rawHTML []byte, assets ...Mis
 		return "", fmt.Errorf("encode page metadata: %w", err)
 	}
 	metadataJSON = append(metadataJSON, '\n')
-	if err := writeSyncedFile(filepath.Join(staging, "metadata.json"), metadataJSON); err != nil {
+	if err := writeStagedFile(filepath.Join(staging, "metadata.json"), metadataJSON); err != nil {
 		return "", fmt.Errorf("write page metadata: %w", err)
 	}
 	assetsPublished := false
@@ -272,7 +272,7 @@ func assetFileName(rawURL string) string {
 	return hex.EncodeToString(digest[:]) + extension
 }
 
-func writeSyncedFile(path string, content []byte) error {
+func writeStagedFile(path string, content []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
@@ -281,10 +281,6 @@ func writeSyncedFile(path string, content []byte) error {
 		return err
 	}
 	if _, err := file.Write(content); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
 		_ = file.Close()
 		return err
 	}

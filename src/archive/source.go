@@ -213,7 +213,7 @@ func writeSourcesAtReusing(root, relativeTarget string, sources []RecoveredSourc
 	}
 	defer os.RemoveAll(staging)
 	for _, file := range files {
-		if err := writeSyncedFile(filepath.Join(staging, file.path), file.group.content); err != nil {
+		if err := writeStagedFile(filepath.Join(staging, file.path), file.group.content); err != nil {
 			return "", false, fmt.Errorf("write recovered source %q: %w", file.group.path, err)
 		}
 	}
@@ -223,7 +223,7 @@ func writeSourcesAtReusing(root, relativeTarget string, sources []RecoveredSourc
 			return "", false, fmt.Errorf("encode recovered-source metadata: %w", err)
 		}
 		index = append(index, '\n')
-		if err := writeSyncedFile(filepath.Join(staging, "metadata.json"), index); err != nil {
+		if err := writeStagedFile(filepath.Join(staging, "metadata.json"), index); err != nil {
 			return "", false, fmt.Errorf("write recovered-source metadata: %w", err)
 		}
 	}

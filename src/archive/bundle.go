@@ -133,7 +133,7 @@ func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 			continue
 		}
 		metadataPath := filepath.Join(staging, "metadata.json")
-		if err := writeSyncedFile(filepath.Join(staging, "bundle.js"), bundle.Content); err != nil {
+		if err := writeStagedFile(filepath.Join(staging, "bundle.js"), bundle.Content); err != nil {
 			_ = os.RemoveAll(staging)
 			markBundleArchiveFailure(bundle, err)
 			writeErrors = append(writeErrors, fmt.Errorf("write bundle content: %w", err))
@@ -160,7 +160,7 @@ func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 				"source-maps",
 				mapFile,
 			))
-			if err := writeSyncedFile(filepath.Join(staging, "source-maps", mapFile), sourceMap.Content); err != nil {
+			if err := writeStagedFile(filepath.Join(staging, "source-maps", mapFile), sourceMap.Content); err != nil {
 				sourceMap.FetchStatus = "archive_failed"
 				sourceMap.Error = err.Error()
 				sourceMap.ArchivePath = ""
@@ -176,7 +176,7 @@ func WriteBundles(root, registryKey, accessProfile, crawlID string, bundles []Bu
 			continue
 		}
 		metadataJSON = append(metadataJSON, '\n')
-		if err := writeSyncedFile(metadataPath, metadataJSON); err != nil {
+		if err := writeStagedFile(metadataPath, metadataJSON); err != nil {
 			_ = os.RemoveAll(staging)
 			markBundleArchiveFailure(bundle, err)
 			writeErrors = append(writeErrors, fmt.Errorf("write bundle metadata: %w", err))

@@ -155,7 +155,7 @@ func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata Pag
 			return nil, err
 		}
 		stagedContribution := filepath.Join(staging, contributionPath)
-		if err := writeSyncedFile(stagedContribution, data); err != nil {
+		if err := writeStagedFile(stagedContribution, data); err != nil {
 			return nil, fmt.Errorf("stage source contribution: %w", err)
 		}
 		prepared.add(stagedContribution, contributionPath)
@@ -226,10 +226,6 @@ func overwriteJSON(path string, value any) error {
 		return err
 	}
 	if _, err := file.Write(append(data, '\n')); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
 		_ = file.Close()
 		return err
 	}
