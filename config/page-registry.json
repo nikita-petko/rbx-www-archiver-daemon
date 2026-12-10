@@ -4,7 +4,8 @@
     "www.roblox.com"
   ],
   "allowed_asset_domains": [
-    "*"
+    "*.rbxcdn.com",
+    "*.roblox.com"
   ],
   "source_map_host_mappings": [
     {

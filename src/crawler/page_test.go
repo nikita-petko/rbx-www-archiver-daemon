@@ -1392,6 +1392,89 @@ func TestGitLayoutReusesConditionalBundle(t *testing.T) {
 	}
 }
 
+func TestRunPagesBuildsBatchSourcesOnlyTreeOnce(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+	var version atomic.Int32
+	version.Store(1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a", "/b":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="Shared"><script src="%s.js"></script></head></html>`, r.URL.Path)
+		case "/a.js":
+			_, _ = w.Write([]byte("//# sourceMappingURL=/a.map"))
+		case "/b.js":
+			_, _ = w.Write([]byte("//# sourceMappingURL=/b.map"))
+		case "/a.map":
+			if version.Load() == 1 {
+				_, _ = w.Write([]byte(`{"version":3,"sources":["src/a.ts"],"sourcesContent":["a1"],"mappings":""}`))
+			} else {
+				_, _ = w.Write([]byte(`{"version":3,"sources":["src/a2.ts"],"sourcesContent":["a2"],"mappings":""}`))
+			}
+		case "/b.map":
+			_, _ = w.Write([]byte(`{"version":3,"sources":["src/b.ts"],"sourcesContent":["b"],"mappings":""}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	serverURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := []registry.Page{
+		{Key: "a", URL: server.URL + "/a", AccessProfile: registry.Unauthenticated},
+		{Key: "b", URL: server.URL + "/b", AccessProfile: registry.Unauthenticated},
+	}
+	site, err := registry.New(registry.Definition{
+		AllowedPageDomains:  []string{serverURL.Hostname()},
+		AllowedAssetDomains: []string{serverURL.Hostname()},
+		Pages:               testPageDefinitions(pages),
+	}, registry.PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	options := RunOptions{
+		BatchMode: true, LayoutMode: archive.LayoutGit, SourceLayout: archive.SourceLayoutSourcesOnly,
+		GitIntegrationEnabled: true,
+	}
+	if err := RunPagesWithOptions(context.Background(), site, pages, root, options, 2); err != nil {
+		t.Fatal(err)
+	}
+	version.Store(2)
+	if err := RunPagesWithOptions(context.Background(), site, pages, root, options, 2); err != nil {
+		t.Fatal(err)
+	}
+	if commits := strings.TrimSpace(string(gitTestOutput(t, root, "rev-list", "--count", "HEAD"))); commits != "2" {
+		t.Fatalf("batch commit count = %q; want one commit per batch", commits)
+	}
+	for _, path := range []string{"src/a2.ts", "src/b.ts"} {
+		if _, err := os.Stat(filepath.Join(root, "sources", "current", filepath.FromSlash(path))); err != nil {
+			t.Errorf("combined source %s is missing: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "sources", "current", "src", "a.ts")); !os.IsNotExist(err) {
+		t.Errorf("superseded source remains in combined tree: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "sources", "current", "metadata.json")); !os.IsNotExist(err) {
+		t.Errorf("sources-only tree unexpectedly has metadata: %v", err)
+	}
+	for _, page := range pages {
+		state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+		if err != nil || state == nil {
+			t.Fatalf("state for %s = %#v, %v", page.Key, state, err)
+		}
+		metadata := readSnapshotMetadataForCrawl(t, root, state.LastSuccessfulCrawlID)
+		if metadata.SourceTreePath != "sources/current" {
+			t.Errorf("page %s source tree path = %q; want sources/current", page.Key, metadata.SourceTreePath)
+		}
+	}
+}
+
 func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
 	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")

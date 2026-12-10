@@ -43,11 +43,13 @@ type RunOptions struct {
 	StartedAt                time.Time
 	Progress                 bool
 	Batch                    *batchPublication
+	batchSourcesOnly         bool
 }
 
 type batchPublication struct {
 	mu      sync.Mutex
 	entries []batchCommitEntry
+	tree    *archive.PreparedLayoutRun
 }
 
 type batchCommitEntry struct {
@@ -57,6 +59,9 @@ type batchCommitEntry struct {
 	crawl         string
 	previousState []byte
 	stateExisted  bool
+	previous      *archive.PageState
+	sources       []archive.RecoveredSource
+	prepared      *archive.PreparedLayoutRun
 }
 
 type CrawlLimits struct {
@@ -157,6 +162,14 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 			}
 			stats[activePages[0]].captureTime += prefetchTime % time.Duration(len(activePages))
 		}
+		mode := options.LayoutMode
+		if mode == "" {
+			mode = archive.LayoutHistorical
+		}
+		options.batchSourcesOnly = mode == archive.LayoutGit && options.SourceLayout == archive.SourceLayoutSourcesOnly
+		if options.batchSourcesOnly {
+			captureBatchPages(ctx, site, pages, preparedPages, archiveRoot, sharedAssets, stats, workerCount, limits)
+		}
 	}
 
 	type pageJob struct {
@@ -214,6 +227,14 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 			}
 			close(jobs)
 			workers.Wait()
+			releasePreparedPageLocks(preparedPages)
+			if failedIndex, sourceErr := finishBatchSourcesOnly(ctx, archiveRoot, options, pages, stats); sourceErr != nil {
+				if failedIndex < 0 {
+					failedIndex = 0
+				}
+				runErrors[failedIndex] = errors.Join(runErrors[failedIndex], fmt.Errorf("batch source tree: %w", sourceErr))
+				stats[failedIndex].err = runErrors[failedIndex]
+			}
 			err := errors.Join(runErrors...)
 			if commitErr := finishBatchCommit(ctx, archiveRoot, options, pages, stats, options.Batch.entries); commitErr != nil {
 				err = errors.Join(err, fmt.Errorf("batch Git commit: %w", commitErr))
@@ -224,6 +245,13 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	}
 	close(jobs)
 	workers.Wait()
+	if failedIndex, sourceErr := finishBatchSourcesOnly(ctx, archiveRoot, options, pages, stats); sourceErr != nil {
+		if failedIndex < 0 {
+			failedIndex = 0
+		}
+		runErrors[failedIndex] = errors.Join(runErrors[failedIndex], fmt.Errorf("batch source tree: %w", sourceErr))
+		stats[failedIndex].err = runErrors[failedIndex]
+	}
 	if commitErr := finishBatchCommit(ctx, archiveRoot, options, pages, stats, options.Batch.entries); commitErr != nil {
 		for index, page := range pages {
 			for _, entry := range options.Batch.entries {
@@ -240,8 +268,207 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	return errors.Join(runErrors...)
 }
 
+func captureBatchPages(ctx context.Context, site *registry.Registry, pages []registry.Page, prepared []*preparedPage, archiveRoot string, sharedAssets *sharedAssetFetches, stats []pageRunStats, concurrency int, limits CrawlLimits) {
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	workers.Add(concurrency)
+	for range concurrency {
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				if prepared[index] == nil || prepared[index].err != nil {
+					continue
+				}
+				prepared[index].unlock = lockPageRun(pages[index])
+				var work *pageProgress
+				if sharedAssets.progress != nil {
+					work = &sharedAssets.progress.pages[index]
+				}
+				if err := capturePageAssets(ctx, site, pages[index], archiveRoot, limits, sharedAssets, &stats[index], work, prepared[index]); err != nil {
+					prepared[index].err = err
+				}
+			}
+		}()
+	}
+	for index := range pages {
+		jobs <- index
+	}
+	close(jobs)
+	workers.Wait()
+}
+
+func releasePreparedPageLocks(prepared []*preparedPage) {
+	for _, input := range prepared {
+		if input != nil && input.unlock != nil {
+			input.unlock()
+			input.unlock = nil
+		}
+	}
+}
+
+func finishBatchSourcesOnly(ctx context.Context, archiveRoot string, options RunOptions, pages []registry.Page, stats []pageRunStats) (int, error) {
+	entries := append([]batchCommitEntry(nil), options.Batch.entries...)
+	if !options.batchSourcesOnly || len(entries) == 0 {
+		return -1, nil
+	}
+	firstIndex := batchEntryPageIndex(pages, entries[0].page)
+	finishedPages := make(map[*archive.PreparedLayoutRun]bool, len(entries))
+	rollback := func(preparedTree *archive.PreparedLayoutRun, cause error) (int, error) {
+		var rollbackErrors []error
+		if preparedTree != nil {
+			if err := preparedTree.Finish(false); err != nil {
+				rollbackErrors = append(rollbackErrors, fmt.Errorf("restore previous combined source tree: %w", err))
+			}
+		}
+		for index := len(entries) - 1; index >= 0; index-- {
+			entry := entries[index]
+			if entry.prepared != nil && !finishedPages[entry.prepared] {
+				if err := entry.prepared.Finish(false); err != nil {
+					pageIndex := batchEntryPageIndex(pages, entry.page)
+					stats[pageIndex].finalizationFailed = true
+					rollbackErrors = append(rollbackErrors, fmt.Errorf("restore page %s: %w", entry.page.Key, err))
+				}
+				finishedPages[entry.prepared] = true
+				pageIndex := batchEntryPageIndex(pages, entry.page)
+				stats[pageIndex].published = false
+			}
+		}
+		options.Batch.entries = nil
+		return firstIndex, errors.Join(append([]error{cause}, rollbackErrors...)...)
+	}
+
+	updates := make([]archive.BatchSourceContribution, 0, len(entries))
+	for _, entry := range entries {
+		updates = append(updates, archive.BatchSourceContribution{
+			RegistryKey: entry.page.Key, AccessProfile: entry.page.AccessProfile, Sources: entry.sources,
+		})
+	}
+	stopPrepare := measureDuration(&stats[firstIndex].prepareTime)
+	sourceTree, err := archive.PrepareBatchSourceTree(archiveRoot, updates)
+	stopPrepare()
+	if err != nil {
+		return rollback(nil, fmt.Errorf("prepare combined batch source tree: %w", err))
+	}
+	if sourceTree == nil {
+		return -1, nil
+	}
+	if options.GitIntegrationEnabled {
+		stopCheck := measureDuration(&stats[firstIndex].gitCheckTime)
+		err := archive.CheckArchivePathsClean(ctx, archiveRoot, sourceTree.CheckPaths())
+		stopCheck()
+		if err != nil {
+			return rollback(sourceTree, fmt.Errorf("check combined source tree before update: %w", err))
+		}
+	}
+
+	treeChanged := true
+	if options.GitIntegrationEnabled {
+		stopCompare := measureDuration(&stats[firstIndex].sourceCompareTime)
+		treeChanged, err = sourceTree.SourceTreeChanged(ctx)
+		stopCompare()
+		if err != nil {
+			return rollback(sourceTree, fmt.Errorf("compare combined batch source tree: %w", err))
+		}
+	}
+	if options.GitIntegrationEnabled && !treeChanged {
+		remaining := make([]batchCommitEntry, 0, len(entries))
+		for _, entry := range entries {
+			signals := entry.prepared.Metadata.ChangeSignals
+			if entry.previous != nil && entry.previous.LayoutMode == archive.LayoutGit &&
+				signals.Changed != nil && !*signals.Changed {
+				pageIndex := batchEntryPageIndex(pages, entry.page)
+				stats[pageIndex].gitSkipped = true
+				stats[pageIndex].published = false
+				if err := entry.prepared.Finish(false); err != nil {
+					finishedPages[entry.prepared] = true
+					stats[pageIndex].finalizationFailed = true
+					return rollback(sourceTree, fmt.Errorf("discard unchanged page %s: %w", entry.page.Key, err))
+				}
+				finishedPages[entry.prepared] = true
+				glog.Infof("Page unchanged: %q (profile=%q); skipping Git commit", entry.page.Key, entry.page.AccessProfile)
+				continue
+			}
+			remaining = append(remaining, entry)
+		}
+		entries = remaining
+		options.Batch.entries = entries
+		if len(entries) == 0 {
+			if err := sourceTree.Finish(false); err != nil {
+				return firstIndex, fmt.Errorf("clean unchanged batch source tree: %w", err)
+			}
+			return -1, nil
+		}
+	}
+
+	if !sourceTree.SourceTreeReused {
+		if err := sourceTree.Publish(); err != nil {
+			return rollback(sourceTree, fmt.Errorf("publish combined batch source tree: %w", err))
+		}
+		if paths := sourceTree.Paths(); len(paths) > 0 {
+			entries[0].paths = append(entries[0].paths, paths...)
+			options.Batch.entries = entries
+		}
+	}
+
+	commits := make([]archive.BatchPageCommit, 0, len(entries))
+	for _, entry := range entries {
+		commits = append(commits, archive.BatchPageCommit{
+			Paths: entry.paths, State: entry.state,
+			PreviousState: entry.previousState, StateExisted: entry.stateExisted,
+		})
+	}
+	stopState := measureDuration(&stats[firstIndex].commitStateTime)
+	err = archive.WriteBatchPageStates(archiveRoot, commits)
+	stopState()
+	if err != nil {
+		return rollback(sourceTree, fmt.Errorf("update batch page states: %w", err))
+	}
+
+	stats[firstIndex].sourceTreePrepared = true
+	stats[firstIndex].sourceTreeReused = sourceTree.SourceTreeReused
+	if options.GitIntegrationEnabled {
+		options.Batch.tree = sourceTree
+		return -1, nil
+	}
+	var finalizeErrors []error
+	for _, entry := range entries {
+		pageIndex := batchEntryPageIndex(pages, entry.page)
+		if entry.prepared != nil {
+			if err := entry.prepared.Finish(true); err != nil {
+				stats[pageIndex].finalizationFailed = true
+				finalizeErrors = append(finalizeErrors, fmt.Errorf("finalize page %s: %w", entry.page.Key, err))
+			}
+		}
+	}
+	if err := sourceTree.Finish(true); err != nil {
+		stats[firstIndex].finalizationFailed = true
+		finalizeErrors = append(finalizeErrors, fmt.Errorf("finalize combined source tree: %w", err))
+	}
+	if len(finalizeErrors) > 0 {
+		return firstIndex, errors.Join(finalizeErrors...)
+	}
+	return -1, nil
+}
+
+func batchEntryPageIndex(pages []registry.Page, target registry.Page) int {
+	for index, page := range pages {
+		if page.Key == target.Key && page.AccessProfile == target.AccessProfile {
+			return index
+		}
+	}
+	return 0
+}
+
 func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptions, pages []registry.Page, stats []pageRunStats, entries []batchCommitEntry) error {
-	if !options.GitIntegrationEnabled || len(entries) == 0 {
+	if !options.GitIntegrationEnabled {
+		return nil
+	}
+	if len(entries) == 0 {
+		if options.Batch != nil && options.Batch.tree != nil {
+			err := options.Batch.tree.Finish(true)
+			options.Batch.tree = nil
+			return err
+		}
 		return nil
 	}
 	commits := make([]archive.BatchPageCommit, 0, len(entries))
@@ -255,6 +482,7 @@ func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptio
 	err := archive.CommitBatch(ctx, archiveRoot, fmt.Sprintf("Archive crawl batch (%d pages)", len(entries)), commits)
 	elapsed := time.Since(started)
 	if err == nil {
+		var finalizeErrors []error
 		for entryIndex, entry := range entries {
 			for index, page := range pages {
 				if page.Key == entry.page.Key && page.AccessProfile == entry.page.AccessProfile {
@@ -265,10 +493,27 @@ func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptio
 					break
 				}
 			}
+			if entry.prepared != nil {
+				if err := entry.prepared.Finish(true); err != nil {
+					pageIndex := batchEntryPageIndex(pages, entry.page)
+					stats[pageIndex].finalizationFailed = true
+					finalizeErrors = append(finalizeErrors, fmt.Errorf("finalize page %s: %w", entry.page.Key, err))
+				}
+			}
 		}
 		glog.V(51).Infof("Local Git batch commit completed pages=%d elapsed=%s", len(entries), elapsed)
 		if options.GitHubIntegrationEnabled {
 			syncBatchGitHub(ctx, archiveRoot, options.GitHubConfig, entries, stats, pages)
+		}
+		if options.Batch != nil && options.Batch.tree != nil {
+			if err := options.Batch.tree.Finish(true); err != nil {
+				stats[batchEntryPageIndex(pages, entries[0].page)].finalizationFailed = true
+				finalizeErrors = append(finalizeErrors, fmt.Errorf("finalize combined source tree: %w", err))
+			}
+			options.Batch.tree = nil
+		}
+		if len(finalizeErrors) > 0 {
+			return errors.Join(finalizeErrors...)
 		}
 	} else {
 		entry := entries[0]
@@ -277,6 +522,31 @@ func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptio
 				stats[index].commitStateTime += elapsed
 				break
 			}
+		}
+		if options.batchSourcesOnly {
+			var rollbackErrors []error
+			if stateErr := archive.RestoreBatchPageStates(archiveRoot, commits); stateErr != nil {
+				rollbackErrors = append(rollbackErrors, stateErr)
+			}
+			if options.Batch != nil && options.Batch.tree != nil {
+				if treeErr := options.Batch.tree.Finish(false); treeErr != nil {
+					rollbackErrors = append(rollbackErrors, fmt.Errorf("restore previous combined source tree: %w", treeErr))
+				}
+				options.Batch.tree = nil
+			}
+			for _, entry := range entries {
+				if entry.prepared == nil {
+					continue
+				}
+				if err := entry.prepared.Finish(false); err != nil {
+					pageIndex := batchEntryPageIndex(pages, entry.page)
+					stats[pageIndex].finalizationFailed = true
+					rollbackErrors = append(rollbackErrors, fmt.Errorf("restore page %s: %w", entry.page.Key, err))
+				}
+				pageIndex := batchEntryPageIndex(pages, entry.page)
+				stats[pageIndex].published = false
+			}
+			err = errors.Join(append([]error{err}, rollbackErrors...)...)
 		}
 	}
 	return err
@@ -377,6 +647,11 @@ type preparedPage struct {
 	parsedHTML   *gohtml.Node
 	metadata     archive.PageMetadata
 	budget       *assetCaptureBudget
+	previous     *archive.PageState
+	sources      []archive.RecoveredSource
+	complete     bool
+	captured     bool
+	unlock       func()
 	err          error
 }
 
@@ -632,8 +907,73 @@ func readPageDocument(ctx context.Context, site *registry.Registry, page registr
 	return input
 }
 
+func capturePageAssets(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, limits CrawlLimits, sharedAssets *sharedAssetFetches, stats *pageRunStats, work *pageProgress, input *preparedPage) error {
+	if input.err != nil {
+		return input.err
+	}
+	previous, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+	if err != nil {
+		return fmt.Errorf("load previous page state: %w", err)
+	}
+	input.previous = previous
+	if work != nil {
+		work.stage.Store(1)
+	}
+	glog.V(51).Infof("Page parsed page=%q profile=%s crawl=%s bytes=%d identity=%s bundle_references=%d discovery_truncated=%t", page.Key, page.AccessProfile, input.metadata.CrawlID, len(input.rawHTML), input.metadata.IdentityClassification, len(input.metadata.BundleReferences), input.metadata.BundleDiscoveryTruncated)
+
+	budget := input.budget
+	if budget == nil {
+		budget = newAssetCaptureBudget(limits)
+		budget.shared = sharedAssets
+		input.budget = budget
+	}
+	budget.progress = sharedAssets.progress
+	budget.work = work
+	stopCapture := measureDuration(&stats.captureTime)
+	defer stopCapture()
+	bundles, sources, bundleCaptureTruncated := captureBundles(ctx, site, page, input.pageURL, input.headers, input.metadata.BundleReferences, budget, archiveRoot, previous)
+	input.metadata.Bundles = bundles
+	input.metadata.BundleCaptureTruncated = bundleCaptureTruncated || input.metadata.BundleDiscoveryTruncated
+	input.metadata.BundleCaptureStatus = bundleCaptureStatus(bundles, input.metadata.BundleCaptureTruncated)
+	input.metadata.SourceTreeStatus = sourceTreeStatus(bundles, sources)
+	if page.ArchiveMiscAssets && input.metadata.IdentityClassification == archive.IdentityMisc {
+		assets, truncated := captureMiscAssets(ctx, site, page, input.pageURL, input.headers, input.parsedHTML, budget)
+		input.metadata.MiscAssets = assets
+		input.metadata.MiscAssetCaptureTruncated = truncated
+		input.metadata.MiscAssetCaptureStatus = miscAssetCaptureStatus(assets, truncated)
+	} else if page.ArchiveMiscAssets {
+		input.metadata.MiscAssetCaptureStatus = "not_applicable"
+	}
+	input.sources = sources
+	stats.capture(input.metadata, sources, budget)
+	stopCapture()
+	glog.V(51).Infof("Capture finished page=%q profile=%s crawl=%s bundles=%d bundle_status=%s source_tree_status=%s sources=%d misc_assets=%d misc_status=%s requests=%d bytes=%d", page.Key, page.AccessProfile, input.metadata.CrawlID, len(bundles), input.metadata.BundleCaptureStatus, input.metadata.SourceTreeStatus, len(sources), len(input.metadata.MiscAssets), input.metadata.MiscAssetCaptureStatus, budget.requests, budget.totalBytes)
+	if glog.V(52) {
+		for _, captured := range bundles {
+			glog.Infof("Bundle result page=%q profile=%s %s fetch=%s status=%d source_maps=%d source_map_status=%s", page.Key, page.AccessProfile, crawlerhttp.DescribeTarget(captured.URL), captured.FetchStatus, captured.ResponseStatus, len(captured.SourceMaps), captured.SourceMapStatus)
+			for _, sourceMap := range captured.SourceMaps {
+				glog.Infof("Source map result page=%q profile=%s %s mapped=%t fetch=%s status=%d parse=%s sources=%d error=%q", page.Key, page.AccessProfile, crawlerhttp.DescribeTarget(sourceMap.URL), sourceMap.RetrievalURL != "", sourceMap.FetchStatus, sourceMap.ResponseStatus, sourceMap.ParseStatus, sourceMap.SourceCount, sourceMap.Error)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	input.complete = input.metadata.BundleCaptureStatus == "complete" &&
+		(input.metadata.SourceTreeStatus == "complete" || input.metadata.SourceTreeStatus == "empty" || input.metadata.SourceTreeStatus == "not_found") &&
+		(!page.ArchiveMiscAssets || input.metadata.IdentityClassification != archive.IdentityMisc || input.metadata.MiscAssetCaptureStatus == "complete")
+	input.captured = true
+	return nil
+}
+
 func runPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions, sharedAssets *sharedAssetFetches, stats *pageRunStats, work *pageProgress, pageInput *preparedPage) (runErr error) {
-	unlock := lockPageRun(page)
+	var unlock func()
+	if pageInput != nil && pageInput.unlock != nil {
+		unlock = pageInput.unlock
+		pageInput.unlock = nil
+	} else {
+		unlock = lockPageRun(page)
+	}
 	defer unlock()
 
 	limits, err := options.Limits.resolved()
@@ -674,10 +1014,6 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		glog.V(51).Infof("Page run failed page=%q profile=%s attempt=%s elapsed=%s", page.Key, page.AccessProfile, attemptCrawlID, time.Since(attemptStartedAt))
 	}()
 
-	previousState, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
-	if err != nil {
-		return fmt.Errorf("load previous page state: %w", err)
-	}
 	if pageInput == nil {
 		pageInput = readPageDocument(ctx, site, page, limits, stats)
 	}
@@ -685,57 +1021,27 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	if pageInput.err != nil {
 		return pageInput.err
 	}
-	rawHTML := pageInput.rawHTML
-	parsedHTML := pageInput.parsedHTML
-	pageURL := pageInput.pageURL
-	headers := pageInput.headers
-	metadata := pageInput.metadata
-	if work != nil {
-		work.stage.Store(1)
-	}
-	glog.V(51).Infof("Page parsed page=%q profile=%s crawl=%s bytes=%d identity=%s bundle_references=%d discovery_truncated=%t", page.Key, page.AccessProfile, metadata.CrawlID, len(rawHTML), metadata.IdentityClassification, len(metadata.BundleReferences), metadata.BundleDiscoveryTruncated)
-
-	budget := pageInput.budget
-	if budget == nil {
-		budget = newAssetCaptureBudget(limits)
-		budget.shared = sharedAssets
-	}
-	budget.progress = sharedAssets.progress
-	budget.work = work
-	stopCapture := measureDuration(&stats.captureTime)
-	defer stopCapture()
-	bundles, recoveredSources, bundleCaptureTruncated := captureBundles(ctx, site, page, pageURL, headers, metadata.BundleReferences, budget, archiveRoot, previousState)
-	metadata.Bundles = bundles
-	metadata.BundleCaptureTruncated = bundleCaptureTruncated || metadata.BundleDiscoveryTruncated
-	metadata.BundleCaptureStatus = bundleCaptureStatus(bundles, metadata.BundleCaptureTruncated)
-	metadata.SourceTreeStatus = sourceTreeStatus(bundles, recoveredSources)
-	if page.ArchiveMiscAssets && metadata.IdentityClassification == archive.IdentityMisc {
-		assets, truncated := captureMiscAssets(ctx, site, page, pageURL, headers, parsedHTML, budget)
-		metadata.MiscAssets = assets
-		metadata.MiscAssetCaptureTruncated = truncated
-		metadata.MiscAssetCaptureStatus = miscAssetCaptureStatus(assets, truncated)
-	} else if page.ArchiveMiscAssets {
-		metadata.MiscAssetCaptureStatus = "not_applicable"
-	}
-	stats.capture(metadata, recoveredSources, budget)
-	stopCapture()
-	glog.V(51).Infof("Capture finished page=%q profile=%s crawl=%s bundles=%d bundle_status=%s source_tree_status=%s sources=%d misc_assets=%d misc_status=%s requests=%d bytes=%d", page.Key, page.AccessProfile, metadata.CrawlID, len(bundles), metadata.BundleCaptureStatus, metadata.SourceTreeStatus, len(recoveredSources), len(metadata.MiscAssets), metadata.MiscAssetCaptureStatus, budget.requests, budget.totalBytes)
-	if glog.V(52) {
-		for _, captured := range bundles {
-			glog.Infof("Bundle result page=%q profile=%s %s fetch=%s status=%d source_maps=%d source_map_status=%s", page.Key, page.AccessProfile, crawlerhttp.DescribeTarget(captured.URL), captured.FetchStatus, captured.ResponseStatus, len(captured.SourceMaps), captured.SourceMapStatus)
-			for _, sourceMap := range captured.SourceMaps {
-				glog.Infof("Source map result page=%q profile=%s %s mapped=%t fetch=%s status=%d parse=%s sources=%d error=%q", page.Key, page.AccessProfile, crawlerhttp.DescribeTarget(sourceMap.URL), sourceMap.RetrievalURL != "", sourceMap.FetchStatus, sourceMap.ResponseStatus, sourceMap.ParseStatus, sourceMap.SourceCount, sourceMap.Error)
-			}
+	if !pageInput.captured {
+		if err := capturePageAssets(ctx, site, page, archiveRoot, limits, sharedAssets, stats, work, pageInput); err != nil {
+			return err
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	complete := metadata.BundleCaptureStatus == "complete" &&
-		(metadata.SourceTreeStatus == "complete" || metadata.SourceTreeStatus == "empty" || metadata.SourceTreeStatus == "not_found") &&
-		(!page.ArchiveMiscAssets || metadata.IdentityClassification != archive.IdentityMisc || metadata.MiscAssetCaptureStatus == "complete")
+	rawHTML := pageInput.rawHTML
+	metadata := pageInput.metadata
+	recoveredSources := pageInput.sources
+	previousState := pageInput.previous
+	complete := pageInput.complete
 	if err := os.MkdirAll(archiveRoot, 0755); err != nil {
 		return fmt.Errorf("create archive root: %w", err)
+	}
+	var prepared *archive.PreparedLayoutRun
+	if options.batchSourcesOnly {
+		stopPrepare := measureDuration(&stats.prepareTime)
+		prepared, err = archive.PrepareLayoutRunWithoutCombinedSourceTree(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete, options.SourceLayout, options.OmitRegistryKeyFromPaths)
+		stopPrepare()
+		if err != nil {
+			return fmt.Errorf("prepare page archive: %w", err)
+		}
 	}
 	if options.Batch != nil {
 		if sharedAssets.progress != nil {
@@ -771,21 +1077,25 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		}
 		defer publicationUnlock()
 	}
-	stopPrepare := measureDuration(&stats.prepareTime)
-	prepared, err := archive.PrepareLayoutRunWithPathOptions(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete, options.SourceLayout, options.OmitRegistryKeyFromPaths)
-	stopPrepare()
-	if err != nil {
-		return fmt.Errorf("prepare page archive: %w", err)
+	if !options.batchSourcesOnly {
+		stopPrepare := measureDuration(&stats.prepareTime)
+		prepared, err = archive.PrepareLayoutRunWithPathOptions(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete, options.SourceLayout, options.OmitRegistryKeyFromPaths)
+		stopPrepare()
+		if err != nil {
+			return fmt.Errorf("prepare page archive: %w", err)
+		}
 	}
-	stats.sourceTreePrepared = complete
+	stats.sourceTreePrepared = complete && !options.batchSourcesOnly
 	stats.sourceTreeReused = prepared.SourceTreeReused
 	published := false
 	defer func() {
 		stopCleanup := measureDuration(&stats.cleanupTime)
 		defer stopCleanup()
-		if err := prepared.Finish(published); err != nil {
-			stats.finalizationFailed = true
-			runErr = errors.Join(runErr, err)
+		if !options.batchSourcesOnly || !complete || !published {
+			if err := prepared.Finish(published); err != nil {
+				stats.finalizationFailed = true
+				runErr = errors.Join(runErr, err)
+			}
 		}
 		stats.published = published
 		stats.incomplete = published && !complete
@@ -805,7 +1115,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 			return fmt.Errorf("check archive before update: %w", err)
 		}
 		signals := prepared.Metadata.ChangeSignals
-		if previousState != nil && previousState.LayoutMode == mode && signals.Changed != nil && !*signals.Changed {
+		if !options.batchSourcesOnly && previousState != nil && previousState.LayoutMode == mode && signals.Changed != nil && !*signals.Changed {
 			stopCompare := measureDuration(&stats.sourceCompareTime)
 			changed, err := prepared.SourceTreeChanged(ctx)
 			stopCompare()
@@ -844,7 +1154,23 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	stats.changes = &metadata.ChangeSignals
 	nextState := prepared.State
 
-	if options.GitIntegrationEnabled {
+	if options.batchSourcesOnly {
+		stopCommit := measureDuration(&stats.commitStateTime)
+		statePath := archive.PageStatePath(archiveRoot, nextState.RegistryKey, nextState.AccessProfile)
+		previousStateData, previousStateErr := os.ReadFile(statePath)
+		stateExisted := previousStateErr == nil
+		if previousStateErr != nil && !os.IsNotExist(previousStateErr) {
+			stopCommit()
+			return fmt.Errorf("read previous page state before batch commit: %w", previousStateErr)
+		}
+		options.Batch.entries = append(options.Batch.entries, batchCommitEntry{
+			page: page, paths: prepared.Paths(), state: nextState, crawl: metadata.CrawlID,
+			previousState: previousStateData, stateExisted: stateExisted, previous: previousState,
+			sources: recoveredSources, prepared: prepared,
+		})
+		stopCommit()
+		published = true
+	} else if options.GitIntegrationEnabled {
 		if options.Batch != nil {
 			stopCommit := measureDuration(&stats.commitStateTime)
 			statePath := archive.PageStatePath(archiveRoot, nextState.RegistryKey, nextState.AccessProfile)

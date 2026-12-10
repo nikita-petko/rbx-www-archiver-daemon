@@ -21,6 +21,40 @@ type BatchPageCommit struct {
 	StateExisted  bool
 }
 
+func WriteBatchPageStates(root string, commits []BatchPageCommit) error {
+	written := 0
+	for index, commit := range commits {
+		if err := WriteBatchPageState(root, commit.State); err != nil {
+			rollbackErrors := make([]error, 0)
+			for restoreIndex := written - 1; restoreIndex >= 0; restoreIndex-- {
+				previous := commits[restoreIndex]
+				statePath := pageStatePath(root, previous.State.RegistryKey, previous.State.AccessProfile)
+				if restoreErr := restoreStateFile(statePath, previous.PreviousState, previous.StateExisted); restoreErr != nil {
+					rollbackErrors = append(rollbackErrors, fmt.Errorf("restore page state %s/%s: %w",
+						previous.State.RegistryKey, previous.State.AccessProfile, restoreErr))
+				}
+			}
+			return errors.Join(append([]error{fmt.Errorf("write batch page state %s/%s: %w",
+				commit.State.RegistryKey, commit.State.AccessProfile, err)}, rollbackErrors...)...)
+		}
+		written = index + 1
+	}
+	return nil
+}
+
+func RestoreBatchPageStates(root string, commits []BatchPageCommit) error {
+	var errs []error
+	for index := len(commits) - 1; index >= 0; index-- {
+		commit := commits[index]
+		statePath := pageStatePath(root, commit.State.RegistryKey, commit.State.AccessProfile)
+		if err := restoreStateFile(statePath, commit.PreviousState, commit.StateExisted); err != nil {
+			errs = append(errs, fmt.Errorf("restore page state %s/%s: %w",
+				commit.State.RegistryKey, commit.State.AccessProfile, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 type previousBatchState struct {
 	path    string
 	data    []byte

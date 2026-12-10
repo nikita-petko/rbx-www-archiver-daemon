@@ -40,6 +40,14 @@ func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata Pag
 }
 
 func PrepareLayoutRunWithPathOptions(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool, sourceMode SourceLayoutMode, omitRegistryKey bool) (_ *PreparedLayoutRun, err error) {
+	return prepareLayoutRunWithPathOptions(root, mode, metadata, rawHTML, sources, previous, complete, sourceMode, omitRegistryKey, false)
+}
+
+func PrepareLayoutRunWithoutCombinedSourceTree(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool, sourceMode SourceLayoutMode, omitRegistryKey bool) (_ *PreparedLayoutRun, err error) {
+	return prepareLayoutRunWithPathOptions(root, mode, metadata, rawHTML, sources, previous, complete, sourceMode, omitRegistryKey, true)
+}
+
+func prepareLayoutRunWithPathOptions(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool, sourceMode SourceLayoutMode, omitRegistryKey, deferCombinedSourceTree bool) (_ *PreparedLayoutRun, err error) {
 	if err := mode.Validate(); err != nil {
 		return nil, err
 	}
@@ -126,33 +134,37 @@ func PrepareLayoutRunWithPathOptions(root string, mode LayoutMode, metadata Page
 	metadata.Bundles = bundles
 
 	if complete {
-		combined, err := combinedSources(root, metadata, sources)
-		if err != nil {
-			return nil, err
-		}
 		sourcePath := layoutSourcesPath(mode, metadata.CrawlID)
-		var existingSources string
-		if mode == LayoutGit && sourceMode == SourceLayoutSourcesOnly {
-			info, statErr := os.Lstat(filepath.Join(root, "sources"))
-			if statErr != nil && !os.IsNotExist(statErr) {
-				return nil, fmt.Errorf("check existing source parent: %w", statErr)
-			}
-			if statErr == nil && info.IsDir() {
-				existingSources = filepath.Join(root, sourcePath)
-			}
-		}
-		stagedSources, reused, err := writeSourcesAtReusing(staging, sourcePath, combined, sourceMode, existingSources)
-		if err != nil {
-			return nil, err
-		}
-		if reused {
-			prepared.checks = append(prepared.checks, existingSources)
+		if deferCombinedSourceTree {
+			metadata.SourceTreePath = filepath.ToSlash(sourcePath)
 		} else {
-			prepared.add(stagedSources, sourcePath)
+			combined, err := combinedSources(root, metadata, sources)
+			if err != nil {
+				return nil, err
+			}
+			var existingSources string
+			if mode == LayoutGit && sourceMode == SourceLayoutSourcesOnly {
+				info, statErr := os.Lstat(filepath.Join(root, "sources"))
+				if statErr != nil && !os.IsNotExist(statErr) {
+					return nil, fmt.Errorf("check existing source parent: %w", statErr)
+				}
+				if statErr == nil && info.IsDir() {
+					existingSources = filepath.Join(root, sourcePath)
+				}
+			}
+			stagedSources, reused, err := writeSourcesAtReusing(staging, sourcePath, combined, sourceMode, existingSources)
+			if err != nil {
+				return nil, err
+			}
+			if reused {
+				prepared.checks = append(prepared.checks, existingSources)
+			} else {
+				prepared.add(stagedSources, sourcePath)
+			}
+			prepared.SourceTreeReused = reused
+			prepared.sourceStaging = stagedSources
+			metadata.SourceTreePath = filepath.ToSlash(sourcePath)
 		}
-		prepared.SourceTreeReused = reused
-		prepared.sourceStaging = stagedSources
-		metadata.SourceTreePath = filepath.ToSlash(sourcePath)
 
 		for i := range sources {
 			sources[i].RegistryKey = metadata.RegistryKey
@@ -228,6 +240,55 @@ func PrepareLayoutRunWithPathOptions(root string, mode LayoutMode, metadata Page
 		if err := prepared.removeObsolete(*previous, metadata); err != nil {
 			return nil, err
 		}
+	}
+	return prepared, nil
+}
+
+func PrepareBatchSourceTree(root string, updates []BatchSourceContribution) (_ *PreparedLayoutRun, err error) {
+	if len(updates) == 0 {
+		return nil, nil
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve archive root: %w", err)
+	}
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return nil, fmt.Errorf("create archive root: %w", err)
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve archive root symlinks: %w", err)
+	}
+	combined, err := combinedSourcesForBatch(root, updates)
+	if err != nil {
+		return nil, err
+	}
+	staging, err := os.MkdirTemp(root, ".batch-sources-pending-")
+	if err != nil {
+		return nil, fmt.Errorf("stage batch source tree: %w", err)
+	}
+	prepared := &PreparedLayoutRun{
+		root: root, staging: staging, mode: LayoutGit, sourceMode: SourceLayoutSourcesOnly,
+	}
+	defer func() {
+		if err != nil {
+			if cleanupErr := os.RemoveAll(staging); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove staged batch source tree: %w", cleanupErr))
+			}
+		}
+	}()
+	sourcePath := layoutSourcesPath(LayoutGit, "")
+	existing := filepath.Join(root, sourcePath)
+	staged, reused, err := writeSourcesAtReusing(staging, sourcePath, combined, SourceLayoutSourcesOnly, existing)
+	if err != nil {
+		return nil, fmt.Errorf("prepare combined batch source tree: %w", err)
+	}
+	prepared.SourceTreeReused = reused
+	prepared.sourceStaging = staged
+	if reused {
+		prepared.checks = append(prepared.checks, existing)
+	} else {
+		prepared.add(staged, sourcePath)
 	}
 	return prepared, nil
 }

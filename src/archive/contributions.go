@@ -21,14 +21,37 @@ type sourceContribution struct {
 	Sources       []RecoveredSource `json:"sources"`
 }
 
+type BatchSourceContribution struct {
+	RegistryKey   string
+	AccessProfile string
+	Sources       []RecoveredSource
+}
+
 // combinedSources reconstructs the latest successful contribution of every
 // page, replacing only the contribution for the page currently being saved.
 func combinedSources(root string, current PageMetadata, sources []RecoveredSource) ([]RecoveredSource, error) {
-	combined := make([]RecoveredSource, 0, len(sources))
-	for _, source := range sources {
-		source.RegistryKey = current.RegistryKey
-		source.AccessProfile = current.AccessProfile
-		combined = append(combined, source)
+	return combinedSourcesForBatch(root, []BatchSourceContribution{{
+		RegistryKey: current.RegistryKey, AccessProfile: current.AccessProfile, Sources: sources,
+	}})
+}
+
+func combinedSourcesForBatch(root string, updates []BatchSourceContribution) ([]RecoveredSource, error) {
+	updatedPages := make(map[string]bool, len(updates))
+	var combined []RecoveredSource
+	for _, update := range updates {
+		if update.RegistryKey == "" || update.AccessProfile == "" {
+			return nil, fmt.Errorf("batch source contribution requires a registry key and access profile")
+		}
+		key := update.RegistryKey + "\x00" + update.AccessProfile
+		if updatedPages[key] {
+			return nil, fmt.Errorf("duplicate batch source contribution for %s/%s", update.RegistryKey, update.AccessProfile)
+		}
+		updatedPages[key] = true
+		for _, source := range update.Sources {
+			source.RegistryKey = update.RegistryKey
+			source.AccessProfile = update.AccessProfile
+			combined = append(combined, source)
+		}
 	}
 	states := filepath.Join(root, "state", "pages")
 	err := filepath.WalkDir(states, func(path string, entry os.DirEntry, walkErr error) error {
@@ -56,7 +79,7 @@ func combinedSources(root string, current PageMetadata, sources []RecoveredSourc
 		if validated == nil {
 			return fmt.Errorf("page state %q disappeared", path)
 		}
-		if state.RegistryKey == current.RegistryKey && state.AccessProfile == current.AccessProfile {
+		if updatedPages[state.RegistryKey+"\x00"+state.AccessProfile] {
 			return nil
 		}
 		contribution, err := os.ReadFile(sourceContributionPath(root, state.RegistryKey, state.AccessProfile))
