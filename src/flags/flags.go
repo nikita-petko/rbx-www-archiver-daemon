@@ -63,6 +63,9 @@ var (
 	// GitIntegrationEnabled initializes and commits completed archive runs to a local Git repository.
 	GitIntegrationEnabled = flag.Bool("git-integration-enabled", false, "Commit completed archive runs to a local Git repository. (environment variable: GIT_INTEGRATION_ENABLED)")
 
+	// GitCommitFilter selects archive artifacts committed by local Git integration.
+	GitCommitFilter = flag.String("git-commit-filter", "", "Comma-separated Git commit selectors (for example bundles:js,page:html); empty commits everything except state. (environment variable: GIT_COMMIT_FILTER)")
+
 	// GitHubIntegrationEnabled pushes successful local archive commits to GitHub.
 	GitHubIntegrationEnabled = flag.Bool("github-integration-enabled", false, "Push successful local archive commits to GitHub. (environment variable: GITHUB_INTEGRATION_ENABLED)")
 
@@ -117,6 +120,7 @@ const FlagsUsageString string = `
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]
 	[--archive-layout[=historical]]
+	[--git-commit-filter[=]]
 	[--omit-registry-key-from-paths[=false]]
 	[--source-layout[=default]]
 	[--github-integration-enabled[=false]] [--github-remote-url[=]] [--github-username[=]] [--github-ssh-key-path[=]]

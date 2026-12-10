@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestCommitPageRunInitializesRepositoryAndCommitsPageState(t *testing.T) {
+func TestCommitPageRunInitializesRepositoryAndLeavesPageStateUncommittedByDefault(t *testing.T) {
 	setTestGitIdentity(t)
 	root := t.TempDir()
 	artifactPath := filepath.Join(root, "pages", "home", "run-1", "page.html")
@@ -27,20 +27,43 @@ func TestCommitPageRunInitializesRepositoryAndCommitsPageState(t *testing.T) {
 		t.Fatal(err)
 	}
 	status := runGitTest(t, root, "status", "--porcelain")
-	if strings.TrimSpace(string(status)) != "" {
-		t.Fatalf("Git status after commit = %q; want clean", status)
+	if !strings.Contains(string(status), "?? state/") {
+		t.Fatalf("Git status after commit = %q; want local untracked page state", status)
 	}
 	message := runGitTest(t, root, "log", "-1", "--format=%s")
 	if strings.TrimSpace(string(message)) != "archive home run-1" {
 		t.Fatalf("commit message = %q", message)
 	}
+	if err := exec.Command("git", "-C", root, "cat-file", "-e", "HEAD:state/pages/home/unauthenticated.json").Run(); err == nil {
+		t.Fatal("page state was included in the default commit")
+	}
 	persisted, err := ReadPageState(root, state.RegistryKey, state.AccessProfile)
 	if err != nil || persisted == nil || persisted.LastSuccessfulCrawlID != state.LastSuccessfulCrawlID {
-		t.Fatalf("committed page state = %#v, %v", persisted, err)
+		t.Fatalf("local page state = %#v, %v", persisted, err)
 	}
 }
 
-func TestCommitBatchInitializesRepositoryAndCommitsAllStates(t *testing.T) {
+func TestCommitPageRunCanIncludeStateByFilter(t *testing.T) {
+	setTestGitIdentity(t)
+	root := t.TempDir()
+	artifactPath := filepath.Join(root, "pages", "home", "run-1", "page.html")
+	if err := os.MkdirAll(filepath.Dir(artifactPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artifactPath, []byte("<html></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	state := testPageState("run-1")
+	committed, err := CommitPageRunWithFilter(context.Background(), root, "archive home run-1", []string{artifactPath}, state, "state,page:html")
+	if err != nil || !committed {
+		t.Fatalf("CommitPageRunWithFilter() = %t, %v; want committed state", committed, err)
+	}
+	if status := strings.TrimSpace(string(runGitTest(t, root, "status", "--porcelain"))); status != "" {
+		t.Fatalf("Git status after state-filtered commit = %q; want clean", status)
+	}
+}
+
+func TestCommitBatchInitializesRepositoryAndLeavesStatesUncommittedByDefault(t *testing.T) {
 	setTestGitIdentity(t)
 	root := t.TempDir()
 	firstArtifact := filepath.Join(root, "pages", "home", "unauthenticated", "run-1", "page.html")
@@ -76,8 +99,8 @@ func TestCommitBatchInitializesRepositoryAndCommitsAllStates(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if status := strings.TrimSpace(string(runGitTest(t, root, "status", "--porcelain"))); status != "" {
-		t.Fatalf("Git status after batch commit = %q", status)
+	if status := string(runGitTest(t, root, "status", "--porcelain")); !strings.Contains(status, "?? state/") {
+		t.Fatalf("Git status after batch commit = %q; want local untracked states", status)
 	}
 	if count := strings.TrimSpace(string(runGitTest(t, root, "rev-list", "--count", "HEAD"))); count != "1" {
 		t.Fatalf("batch commit count = %q; want 1", count)
@@ -85,7 +108,7 @@ func TestCommitBatchInitializesRepositoryAndCommitsAllStates(t *testing.T) {
 	for _, state := range []PageState{first, second} {
 		persisted, err := ReadPageState(root, state.RegistryKey, state.AccessProfile)
 		if err != nil || persisted == nil {
-			t.Fatalf("committed state %s = %#v, %v", state.RegistryKey, persisted, err)
+			t.Fatalf("local state %s = %#v, %v", state.RegistryKey, persisted, err)
 		}
 	}
 }
@@ -139,8 +162,8 @@ func TestCommitBatchParallelStagesAddsUpdatesAndDeletions(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if status := strings.TrimSpace(string(runGitTest(t, root, "status", "--porcelain"))); status != "" {
-		t.Fatalf("Git status after parallel batch commit = %q", status)
+	if status := string(runGitTest(t, root, "status", "--porcelain")); !strings.Contains(status, "?? state/") {
+		t.Fatalf("Git status after parallel batch commit = %q; want local untracked state", status)
 	}
 	if output := string(runGitTest(t, root, "show", "HEAD:assets/current/asset-000.js")); output != "updated" {
 		t.Fatalf("updated asset content = %q", output)
@@ -180,8 +203,8 @@ func TestCommitBatchParallelStagesAddsUpdatesAndDeletions(t *testing.T) {
 	}
 	runGitTest(t, root, "diff", "--cached", "--quiet", "--exit-code")
 	status := string(runGitTest(t, root, "status", "--porcelain"))
-	if strings.Contains(status, "state/pages/") || !strings.Contains(status, "assets/current/asset-002.js") {
-		t.Fatalf("worktree after failed parallel commit = %q; want only the uncommitted asset change", status)
+	if !strings.Contains(status, "?? state/") || !strings.Contains(status, "assets/current/asset-002.js") {
+		t.Fatalf("worktree after failed parallel commit = %q; want uncommitted state and asset changes", status)
 	}
 	persisted, err := ReadPageState(root, previous.RegistryKey, previous.AccessProfile)
 	if err != nil || persisted == nil || persisted.LastSuccessfulCrawlID != next.LastSuccessfulCrawlID {
@@ -269,8 +292,8 @@ func TestCommitPageRunRollsBackStateAndIndexOnCommitFailure(t *testing.T) {
 	}
 	status := runGitTest(t, root, "status", "--porcelain")
 	if !strings.Contains(string(status), "?? pages/home/run-2/") ||
-		strings.Contains(string(status), "state/pages/home/unauthenticated.json") {
-		t.Fatalf("worktree after failed commit = %q; want only the uncommitted artifact", status)
+		!strings.Contains(string(status), "?? state/") {
+		t.Fatalf("worktree after failed commit = %q; want artifact and local state changes", status)
 	}
 }
 

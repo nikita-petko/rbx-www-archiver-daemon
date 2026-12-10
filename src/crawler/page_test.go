@@ -742,8 +742,8 @@ func TestRunPageCommitsCompleteArchiveWhenGitIntegrationEnabled(t *testing.T) {
 		t.Fatalf("committed bundle = %q", committedBundle)
 	}
 	status := gitTestOutput(t, archiveRoot, "status", "--porcelain")
-	if strings.TrimSpace(string(status)) != "" {
-		t.Fatalf("archive Git status = %q; want clean", status)
+	if !strings.Contains(string(status), "?? state/") {
+		t.Fatalf("archive Git status = %q; want local untracked page state", status)
 	}
 }
 
@@ -800,8 +800,8 @@ func TestBatchGitAllowsSharedPathsWhenRegistryKeyIsOmitted(t *testing.T) {
 	if commits := strings.TrimSpace(string(gitTestOutput(t, root, "rev-list", "--count", "HEAD"))); commits != "1" {
 		t.Fatalf("Git commit count = %s; want one batch commit", commits)
 	}
-	if status := strings.TrimSpace(string(gitTestOutput(t, root, "status", "--porcelain"))); status != "" {
-		t.Fatalf("archive Git status = %q; want clean", status)
+	if status := string(gitTestOutput(t, root, "status", "--porcelain")); !strings.Contains(status, "?? state/") {
+		t.Fatalf("archive Git status = %q; want local untracked states", status)
 	}
 }
 
@@ -997,8 +997,11 @@ func TestGitSkipsUnchangedRunsAndCommitsRealChanges(t *testing.T) {
 				if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
 					t.Fatal(err)
 				}
-				if status := strings.TrimSpace(string(gitTestOutput(t, root, "status", "--porcelain", "--untracked-files=all"))); status != "" {
-					t.Fatalf("archive worktree is dirty: %s", status)
+				status := strings.TrimSpace(string(gitTestOutput(t, root, "status", "--porcelain", "--untracked-files=all")))
+				for _, line := range strings.Split(status, "\n") {
+					if line != "" && !strings.Contains(line, "state/") {
+						t.Fatalf("archive worktree has dirty non-state paths: %s", status)
+					}
 				}
 			}
 			head := func() string {
@@ -1133,8 +1136,12 @@ func TestGitSkipsUnchangedRunsAndCommitsRealChanges(t *testing.T) {
 			if err := stateFile.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if err := RunPageWithOptions(context.Background(), site, page, root, options); err == nil || !strings.Contains(err.Error(), "uncommitted") {
-				t.Fatalf("unchanged run ignored dirty state: %v", err)
+			previous := head()
+			if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+				t.Fatalf("unchanged run with locally updated state failed: %v", err)
+			}
+			if head() != previous {
+				t.Fatal("unchanged run with locally updated state created a commit")
 			}
 		})
 	}
@@ -1784,8 +1791,8 @@ func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 	if got := peak.Load(); got != 2 {
 		t.Fatalf("peak concurrent page requests = %d; want 2", got)
 	}
-	if status := strings.TrimSpace(string(gitTestOutput(t, archiveRoot, "status", "--porcelain"))); status != "" {
-		t.Fatalf("Git worktree after concurrent commits = %q; want clean", status)
+	if status := string(gitTestOutput(t, archiveRoot, "status", "--porcelain")); !strings.Contains(status, "?? state/") {
+		t.Fatalf("Git worktree after concurrent commits = %q; want local untracked states", status)
 	}
 	if commits := strings.TrimSpace(string(gitTestOutput(t, archiveRoot, "rev-list", "--count", "HEAD"))); commits != "1" {
 		t.Fatalf("concurrent batch commit count = %q; want 1", commits)

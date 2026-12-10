@@ -321,6 +321,14 @@ must have Git installed and a configured `user.name` and `user.email`. The
 crawler initializes the archive root as its own repository and commits only
 completed page/profile runs. It refuses to use an archive root nested inside
 another repository or to commit when the Git index already has staged changes.
+By default, commits include all archive artifacts except `state/`; state files
+are still written locally for crawl continuity. Set `--git-commit-filter` or
+`GIT_COMMIT_FILTER` to a comma-separated selection such as
+`bundle:js,bundle:metadata,page:html`. Supported selectors include `bundles`
+or `bundle:js`, `bundle:css`, `bundle:metadata`, `bundle:source-map`; `pages`
+or `page:html`, `page:metadata`; and `misc-assets`, `sources`, or `state`.
+Providing selectors includes only matching files; use `all` to include state
+and every other archive artifact.
 
 GitHub synchronization is also optional and requires local Git integration.
 Enable it with `--github-integration-enabled` or

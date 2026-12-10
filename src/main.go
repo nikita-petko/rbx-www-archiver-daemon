@@ -70,6 +70,7 @@ func main() {
 			Progress:                 true,
 			BatchMode:                *flags.BatchMode,
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
+			GitCommitFilter:          *flags.GitCommitFilter,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
 			LayoutMode:               mode,
 			OmitRegistryKeyFromPaths: *flags.OmitRegistryKeyFromPaths,

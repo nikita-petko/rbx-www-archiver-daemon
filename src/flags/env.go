@@ -18,6 +18,7 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("SOURCE_LAYOUT", SourceLayout)
 	getEnvironmentVariableOrFlag("ARCHIVE_ROOT", ArchiveRoot)
 	getEnvironmentVariableOrFlag("GIT_INTEGRATION_ENABLED", GitIntegrationEnabled)
+	getEnvironmentVariableOrFlag("GIT_COMMIT_FILTER", GitCommitFilter)
 	getEnvironmentVariableOrFlag("GITHUB_INTEGRATION_ENABLED", GitHubIntegrationEnabled)
 	getEnvironmentVariableOrFlag("GITHUB_REMOTE_URL", GitHubRemoteURL)
 	getEnvironmentVariableOrFlag("GITHUB_USERNAME", GitHubUsername)

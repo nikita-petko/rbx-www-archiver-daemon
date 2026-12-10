@@ -33,6 +33,7 @@ const maxPageResponseBytes = 10 << 20
 
 type RunOptions struct {
 	GitIntegrationEnabled    bool
+	GitCommitFilter          string
 	GitHubIntegrationEnabled bool
 	BatchMode                bool
 	GitHubConfig             archive.GitHubConfig
@@ -354,15 +355,23 @@ func finishBatchSourcesOnly(ctx context.Context, archiveRoot string, options Run
 	}
 	if options.GitIntegrationEnabled {
 		stopCheck := measureDuration(&stats[firstIndex].gitCheckTime)
-		err := archive.CheckArchivePathsClean(ctx, archiveRoot, sourceTree.CheckPaths())
+		checkPaths, err := archive.FilterGitCommitPaths(ctx, archiveRoot, sourceTree.CheckPaths(), options.GitCommitFilter)
+		if err == nil {
+			checkPaths = excludeGitStatePaths(checkPaths)
+			err = archive.CheckArchivePathsClean(ctx, archiveRoot, checkPaths)
+		}
 		stopCheck()
 		if err != nil {
 			return rollback(sourceTree, fmt.Errorf("check combined source tree before update: %w", err))
 		}
 	}
 
-	treeChanged := true
-	if options.GitIntegrationEnabled {
+	commitFilter, err := archive.ParseGitCommitFilter(options.GitCommitFilter)
+	if err != nil {
+		return rollback(sourceTree, err)
+	}
+	treeChanged := !commitFilter.IncludesPath("sources/current/source")
+	if options.GitIntegrationEnabled && strings.TrimSpace(options.GitCommitFilter) == "" {
 		stopCompare := measureDuration(&stats[firstIndex].sourceCompareTime)
 		treeChanged, err = sourceTree.SourceTreeChanged(ctx)
 		stopCompare()
@@ -370,7 +379,7 @@ func finishBatchSourcesOnly(ctx context.Context, archiveRoot string, options Run
 			return rollback(sourceTree, fmt.Errorf("compare combined batch source tree: %w", err))
 		}
 	}
-	if options.GitIntegrationEnabled && !treeChanged {
+	if options.GitIntegrationEnabled && strings.TrimSpace(options.GitCommitFilter) == "" && !treeChanged {
 		remaining := make([]batchCommitEntry, 0, len(entries))
 		for _, entry := range entries {
 			signals := entry.prepared.Metadata.ChangeSignals
@@ -479,14 +488,15 @@ func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptio
 		})
 	}
 	started := time.Now()
-	err := archive.CommitBatch(ctx, archiveRoot, fmt.Sprintf("Archive crawl batch (%d pages)", len(entries)), commits)
+	committed, err := archive.CommitBatchWithFilter(ctx, archiveRoot,
+		fmt.Sprintf("Archive crawl batch (%d pages)", len(entries)), commits, options.GitCommitFilter)
 	elapsed := time.Since(started)
 	if err == nil {
 		var finalizeErrors []error
 		for entryIndex, entry := range entries {
 			for index, page := range pages {
 				if page.Key == entry.page.Key && page.AccessProfile == entry.page.AccessProfile {
-					stats[index].gitCommit = entryIndex == 0
+					stats[index].gitCommit = entryIndex == 0 && committed
 					if entryIndex == 0 {
 						stats[index].commitStateTime += elapsed
 					}
@@ -501,7 +511,9 @@ func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptio
 				}
 			}
 		}
-		glog.V(51).Infof("Local Git batch commit completed pages=%d elapsed=%s", len(entries), elapsed)
+		if committed {
+			glog.V(51).Infof("Local Git batch commit completed pages=%d elapsed=%s", len(entries), elapsed)
+		}
 		if options.GitHubIntegrationEnabled {
 			syncBatchGitHub(ctx, archiveRoot, options.GitHubConfig, entries, stats, pages)
 		}
@@ -626,6 +638,9 @@ func validateRunOptions(options RunOptions) error {
 		return err
 	}
 	if err := options.SourceLayout.Validate(); err != nil {
+		return err
+	}
+	if _, err := archive.ParseGitCommitFilter(options.GitCommitFilter); err != nil {
 		return err
 	}
 	if options.GitHubIntegrationEnabled {
@@ -993,6 +1008,10 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	if err := validateRunOptions(options); err != nil {
 		return err
 	}
+	commitFilter, err := archive.ParseGitCommitFilter(options.GitCommitFilter)
+	if err != nil {
+		return err
+	}
 	mode := options.LayoutMode
 	if mode == "" {
 		mode = archive.LayoutHistorical
@@ -1119,21 +1138,31 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		if options.Batch != nil {
 			checkPaths = checkPathsExcludingBatchChanges(checkPaths, options.Batch.entries)
 		}
-		err := archive.CheckArchivePathsClean(ctx, archiveRoot, checkPaths)
+		checkPaths, err = archive.FilterGitCommitPaths(ctx, archiveRoot, checkPaths, options.GitCommitFilter)
+		if err != nil {
+			return fmt.Errorf("filter archive checks by Git commit selection: %w", err)
+		}
+		checkPaths = excludeGitStatePaths(checkPaths)
+		err = archive.CheckArchivePathsClean(ctx, archiveRoot, checkPaths)
 		stopGitCheck()
 		if err != nil {
 			return fmt.Errorf("check archive before update: %w", err)
 		}
 		signals := prepared.Metadata.ChangeSignals
-		if !options.batchSourcesOnly && previousState != nil && previousState.LayoutMode == mode && signals.Changed != nil && !*signals.Changed {
-			stopCompare := measureDuration(&stats.sourceCompareTime)
-			changed, err := prepared.SourceTreeChanged(ctx)
-			stopCompare()
-			if err != nil {
-				return fmt.Errorf("compare combined source tree: %w", err)
-			}
-			if err := ctx.Err(); err != nil {
-				return err
+		if strings.TrimSpace(options.GitCommitFilter) == "" &&
+			!options.batchSourcesOnly && previousState != nil && previousState.LayoutMode == mode &&
+			signals.Changed != nil && !*signals.Changed {
+			changed := false
+			if commitFilter.IncludesPath("sources/current/source") {
+				stopCompare := measureDuration(&stats.sourceCompareTime)
+				changed, err = prepared.SourceTreeChanged(ctx)
+				stopCompare()
+				if err != nil {
+					return fmt.Errorf("compare combined source tree: %w", err)
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
 			if !changed {
 				stats.changes = &signals
@@ -1204,14 +1233,16 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 			glog.V(51).Infof("Local Git commit starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 			message := fmt.Sprintf("Archive page %s (%s) crawl %s", page.Key, page.AccessProfile, metadata.CrawlID)
 			stopCommit := measureDuration(&stats.commitStateTime)
-			err := archive.CommitPageRun(ctx, archiveRoot, message, prepared.Paths(), nextState)
+			committed, err := archive.CommitPageRunWithFilter(ctx, archiveRoot, message, prepared.Paths(), nextState, options.GitCommitFilter)
 			stopCommit()
 			if err != nil {
 				return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)
 			}
-			stats.gitCommit = true
+			stats.gitCommit = committed
 			published = true
-			glog.V(51).Infof("Local Git commit completed page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
+			if committed {
+				glog.V(51).Infof("Local Git commit completed page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
+			}
 			if options.GitHubIntegrationEnabled {
 				syncGitHub(ctx, archiveRoot, options.GitHubConfig, page, metadata.CrawlID, stats)
 			}
@@ -1276,6 +1307,18 @@ func checkPathsExcludingBatchChanges(paths []string, entries []batchCommitEntry)
 			}
 		}
 		if overlapsPublishedPath {
+			continue
+		}
+		filtered = append(filtered, path)
+	}
+	return filtered
+}
+
+func excludeGitStatePaths(paths []string) []string {
+	filtered := make([]string, 0, len(paths))
+	for _, path := range paths {
+		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(path)))
+		if clean == "state" || strings.HasPrefix(clean, "state/") {
 			continue
 		}
 		filtered = append(filtered, path)

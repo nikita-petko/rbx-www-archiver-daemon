@@ -24,50 +24,40 @@ func (run *PreparedLayoutRun) SourceTreeChanged(ctx context.Context) (bool, erro
 	if !hasHead {
 		return true, nil
 	}
-	output, err := runGit(ctx, run.root, "log", "-1", "--format=", "--name-only", "--diff-filter=AM", "--", "state/pages")
+	output, err := runGit(ctx, run.root, "log", "-1", "--format=", "--name-only", "--diff-filter=AM", "--", "sources")
 	if err != nil {
 		return false, fmt.Errorf("find latest committed source tree: %w", err)
 	}
-	var statePaths []string
+	var sourcePaths []string
+	seen := make(map[string]struct{})
 	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
 		if line == "" {
 			continue
 		}
-		if !strings.HasPrefix(line, "state/pages/") || !strings.HasSuffix(line, ".json") {
-			return false, fmt.Errorf("invalid committed source state path")
+		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(line)))
+		parts := strings.Split(clean, "/")
+		if len(parts) < 3 || parts[0] != "sources" || clean != line {
+			return false, fmt.Errorf("invalid committed source path")
 		}
-		statePaths = append(statePaths, line)
+		path := filepath.Join(parts[0], parts[1])
+		if _, exists := seen[path]; exists {
+			continue
+		}
+		seen[path] = struct{}{}
+		sourcePaths = append(sourcePaths, path)
 	}
-	if len(statePaths) == 0 {
+	if len(sourcePaths) == 0 {
 		return true, nil
 	}
 	var newFiles map[string][sha256.Size]byte
-	for _, statePath := range statePaths {
-		data, err := runGit(ctx, run.root, "show", "HEAD:"+statePath)
-		if err != nil {
-			return false, fmt.Errorf("read latest committed source state: %w", err)
-		}
-		var state PageState
-		if err := decodeStrictJSON(data, &state); err != nil {
-			return false, fmt.Errorf("decode latest committed source state: %w", err)
-		}
-		if state.RegistryKey == "" || state.AccessProfile == "" || state.LastSuccessfulCrawlID == "" ||
-			filepath.ToSlash(pageStatePath(run.root, state.RegistryKey, state.AccessProfile)) != filepath.ToSlash(filepath.Join(run.root, filepath.FromSlash(statePath))) {
-			return false, fmt.Errorf("latest committed source state is invalid")
-		}
-		if err := state.LayoutMode.Validate(); err != nil {
-			continue
-		}
-		previous := filepath.Join(run.root, layoutSourcesPath(state.LayoutMode, state.LastSuccessfulCrawlID))
+	for _, sourcePath := range sourcePaths {
+		previous := filepath.Join(run.root, sourcePath)
 		if err := CheckArchivePathsClean(ctx, run.root, []string{previous}); err != nil {
 			return false, fmt.Errorf("check previous source tree: %w", err)
 		}
-		previousMode := state.SourceLayout
-		if previousMode == "" {
-			previousMode, err = inferSourceLayout(previous)
-			if err != nil {
-				return false, err
-			}
+		previousMode, err := inferSourceLayout(previous)
+		if err != nil {
+			return false, err
 		}
 		if err := previousMode.Validate(); err != nil {
 			return false, err

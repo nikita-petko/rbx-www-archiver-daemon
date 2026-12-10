@@ -122,121 +122,173 @@ func CheckArchivePathsClean(ctx context.Context, root string, paths []string) er
 	return nil
 }
 
-func CommitPageRun(ctx context.Context, root, message string, paths []string, state PageState) error {
-	if strings.TrimSpace(root) == "" || strings.TrimSpace(message) == "" || len(paths) == 0 {
-		return fmt.Errorf("archive root, commit message, and page artifact paths are required")
+func FilterGitCommitPaths(ctx context.Context, root string, paths []string, filterValue string) ([]string, error) {
+	filter, err := ParseGitCommitFilter(filterValue)
+	if err != nil {
+		return nil, err
 	}
 	rootPath, err := filepath.Abs(root)
 	if err != nil {
-		return fmt.Errorf("resolve archive root: %w", err)
-	}
-	if err := os.MkdirAll(rootPath, 0755); err != nil {
-		return fmt.Errorf("create archive root: %w", err)
+		return nil, fmt.Errorf("resolve archive root: %w", err)
 	}
 	rootPath, err = filepath.EvalSymlinks(rootPath)
 	if err != nil {
-		return fmt.Errorf("resolve archive root symlinks: %w", err)
+		return nil, fmt.Errorf("resolve archive root symlinks: %w", err)
+	}
+	if err := ensureArchiveRepository(ctx, rootPath); err != nil {
+		return nil, err
+	}
+	relativePaths := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(rootPath, path)
+		}
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("resolve archive path for Git commit filter: %w", err)
+		}
+		relative, err := filepath.Rel(rootPath, absolute)
+		if err != nil || relative == "." || relative == ".." ||
+			strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("archive path is outside the archive root")
+		}
+		relativePaths = append(relativePaths, filepath.ToSlash(relative))
+	}
+	files, err := batchFilesToStage(ctx, rootPath, relativePaths)
+	if err != nil {
+		return nil, err
+	}
+	return filter.FilterPaths(files), nil
+}
+
+func CommitPageRun(ctx context.Context, root, message string, paths []string, state PageState) error {
+	_, err := CommitPageRunWithFilter(ctx, root, message, paths, state, "")
+	return err
+}
+
+func CommitPageRunWithFilter(ctx context.Context, root, message string, paths []string, state PageState, filterValue string) (bool, error) {
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(message) == "" || len(paths) == 0 {
+		return false, fmt.Errorf("archive root, commit message, and page artifact paths are required")
+	}
+	filter, err := ParseGitCommitFilter(filterValue)
+	if err != nil {
+		return false, err
+	}
+	rootPath, err := filepath.Abs(root)
+	if err != nil {
+		return false, fmt.Errorf("resolve archive root: %w", err)
+	}
+	if err := os.MkdirAll(rootPath, 0755); err != nil {
+		return false, fmt.Errorf("create archive root: %w", err)
+	}
+	rootPath, err = filepath.EvalSymlinks(rootPath)
+	if err != nil {
+		return false, fmt.Errorf("resolve archive root symlinks: %w", err)
 	}
 	lock, _ := gitRootLocks.LoadOrStore(rootPath, &sync.Mutex{})
 	mutex := lock.(*sync.Mutex)
 	mutex.Lock()
 	defer mutex.Unlock()
 	if err := ensureArchiveRepository(ctx, rootPath); err != nil {
-		return err
+		return false, err
 	}
 	for _, identity := range []string{"GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"} {
 		if _, err := runGit(ctx, rootPath, "var", identity); err != nil {
-			return fmt.Errorf("local Git integration requires a configured Git author and committer identity: %w", err)
+			return false, fmt.Errorf("local Git integration requires a configured Git author and committer identity: %w", err)
 		}
 	}
 	if err := ensureCleanGitIndex(ctx, rootPath); err != nil {
-		return err
+		return false, err
 	}
 	_, hasPreviousHead, err := gitHead(ctx, rootPath)
 	if err != nil {
-		return fmt.Errorf("read archive Git HEAD: %w", err)
+		return false, fmt.Errorf("read archive Git HEAD: %w", err)
 	}
 	statePath := pageStatePath(rootPath, state.RegistryKey, state.AccessProfile)
-	if hasPreviousHead {
-		stateRelativePath, err := filepath.Rel(rootPath, statePath)
-		if err != nil {
-			return fmt.Errorf("resolve page state path for Git: %w", err)
-		}
-		_, trackedErr := runGit(ctx, rootPath, "ls-files", "--error-unmatch", filepath.ToSlash(stateRelativePath))
-		if trackedErr != nil {
-			var exitError *exec.ExitError
-			if !errors.As(trackedErr, &exitError) || exitError.ExitCode() != 1 {
-				return fmt.Errorf("check whether page state is tracked by Git: %w", trackedErr)
-			}
-		} else if _, err := runGit(ctx, rootPath, "diff", "--quiet", "HEAD", "--", filepath.ToSlash(stateRelativePath)); err != nil {
-			var exitError *exec.ExitError
-			if errors.As(err, &exitError) && exitError.ExitCode() == 1 {
-				return fmt.Errorf("page state has uncommitted changes; refusing to overwrite it during Git commit")
-			}
-			return fmt.Errorf("check committed page state before Git commit: %w", err)
-		}
-	}
 	previousState, previousStateErr := os.ReadFile(statePath)
 	stateExisted := previousStateErr == nil
 	if previousStateErr != nil && !os.IsNotExist(previousStateErr) {
-		return fmt.Errorf("read previous page state before Git commit: %w", previousStateErr)
+		return false, fmt.Errorf("read previous page state before Git commit: %w", previousStateErr)
 	}
 	if err := WritePageState(rootPath, state); err != nil {
-		return fmt.Errorf("write page state before Git commit: %w", err)
+		return false, fmt.Errorf("write page state before Git commit: %w", err)
 	}
-	paths = append(append([]string(nil), paths...), statePath)
+	if filter.IncludesState() {
+		paths = append(append([]string(nil), paths...), statePath)
+	}
 	relativePaths, err := relativeGitPaths(rootPath, paths)
 	if err != nil {
-		return rollbackPageCommit(rootPath, relativePaths, statePath, previousState, stateExisted, hasPreviousHead, err)
+		return false, rollbackPageCommit(rootPath, relativePaths, statePath, previousState, stateExisted, hasPreviousHead, err)
 	}
-	if _, err := runGit(ctx, rootPath, append([]string{"add", "--"}, relativePaths...)...); err != nil {
-		return rollbackPageCommit(rootPath, relativePaths, statePath, previousState, stateExisted, hasPreviousHead, fmt.Errorf("stage completed page archive: %w", err))
+	files, err := batchFilesToStage(ctx, rootPath, relativePaths)
+	if err != nil {
+		return false, rollbackPageCommit(rootPath, relativePaths, statePath, previousState, stateExisted, hasPreviousHead, err)
 	}
-	if err := ensureStagedGitChanges(ctx, rootPath); err != nil {
-		return rollbackPageCommit(rootPath, relativePaths, statePath, previousState, stateExisted, hasPreviousHead, err)
+	files = filter.FilterPaths(files)
+	if len(files) == 0 {
+		return false, nil
+	}
+	if err := stageGitPaths(ctx, rootPath, files, hasPreviousHead); err != nil {
+		return false, rollbackPageCommit(rootPath, files, statePath, previousState, stateExisted, hasPreviousHead, fmt.Errorf("stage completed page archive: %w", err))
+	}
+	hasChanges, err := hasStagedGitChanges(ctx, rootPath)
+	if err != nil {
+		return false, rollbackPageCommit(rootPath, files, statePath, previousState, stateExisted, hasPreviousHead, err)
+	}
+	if !hasChanges {
+		return false, nil
 	}
 	if _, err := runGit(ctx, rootPath, "commit", "--quiet", "-m", message); err != nil {
-		return rollbackPageCommit(rootPath, relativePaths, statePath, previousState, stateExisted, hasPreviousHead, fmt.Errorf("commit completed page archive: %w", err))
+		return false, rollbackPageCommit(rootPath, files, statePath, previousState, stateExisted, hasPreviousHead, fmt.Errorf("commit completed page archive: %w", err))
 	}
-	return nil
+	return true, nil
 }
 
 func CommitBatch(ctx context.Context, root, message string, commits []BatchPageCommit) error {
+	_, err := CommitBatchWithFilter(ctx, root, message, commits, "")
+	return err
+}
+
+func CommitBatchWithFilter(ctx context.Context, root, message string, commits []BatchPageCommit, filterValue string) (bool, error) {
 	if strings.TrimSpace(root) == "" || strings.TrimSpace(message) == "" {
-		return fmt.Errorf("archive root and commit message are required")
+		return false, fmt.Errorf("archive root and commit message are required")
 	}
 	if len(commits) == 0 {
-		return nil
+		return false, nil
+	}
+	filter, err := ParseGitCommitFilter(filterValue)
+	if err != nil {
+		return false, err
 	}
 	rootPath, err := filepath.Abs(root)
 	if err != nil {
-		return fmt.Errorf("resolve archive root: %w", err)
+		return false, fmt.Errorf("resolve archive root: %w", err)
 	}
 	if err := os.MkdirAll(rootPath, 0755); err != nil {
-		return fmt.Errorf("create archive root: %w", err)
+		return false, fmt.Errorf("create archive root: %w", err)
 	}
 	rootPath, err = filepath.EvalSymlinks(rootPath)
 	if err != nil {
-		return fmt.Errorf("resolve archive root symlinks: %w", err)
+		return false, fmt.Errorf("resolve archive root symlinks: %w", err)
 	}
 	lock, _ := gitRootLocks.LoadOrStore(rootPath, &sync.Mutex{})
 	mutex := lock.(*sync.Mutex)
 	mutex.Lock()
 	defer mutex.Unlock()
 	if err := ensureArchiveRepository(ctx, rootPath); err != nil {
-		return err
+		return false, err
 	}
 	for _, identity := range []string{"GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"} {
 		if _, err := runGit(ctx, rootPath, "var", identity); err != nil {
-			return fmt.Errorf("local Git integration requires a configured Git author and committer identity: %w", err)
+			return false, fmt.Errorf("local Git integration requires a configured Git author and committer identity: %w", err)
 		}
 	}
 	if err := ensureCleanGitIndex(ctx, rootPath); err != nil {
-		return err
+		return false, err
 	}
 	_, hasPreviousHead, err := gitHead(ctx, rootPath)
 	if err != nil {
-		return fmt.Errorf("read archive Git HEAD: %w", err)
+		return false, fmt.Errorf("read archive Git HEAD: %w", err)
 	}
 
 	previousStates := make([]previousBatchState, 0, len(commits))
@@ -245,7 +297,7 @@ func CommitBatch(ctx context.Context, root, message string, commits []BatchPageC
 	for _, commit := range commits {
 		statePath := pageStatePath(rootPath, commit.State.RegistryKey, commit.State.AccessProfile)
 		if _, exists := seenStates[statePath]; exists {
-			return fmt.Errorf("duplicate page state in archive batch: %s", statePath)
+			return false, fmt.Errorf("duplicate page state in archive batch: %s", statePath)
 		}
 		seenStates[statePath] = struct{}{}
 		previous := previousBatchState{
@@ -253,27 +305,36 @@ func CommitBatch(ctx context.Context, root, message string, commits []BatchPageC
 		}
 		previousStates = append(previousStates, previous)
 		allPaths = append(allPaths, commit.Paths...)
-		allPaths = append(allPaths, statePath)
+		if filter.IncludesState() {
+			allPaths = append(allPaths, statePath)
+		}
 	}
 	relativePaths, err := relativeGitPaths(rootPath, allPaths)
 	if err != nil {
-		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, err)
+		return false, rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, err)
 	}
-	indexInfo, parallel, err := parallelBatchIndexInfo(ctx, rootPath, relativePaths, hasPreviousHead)
+	files, err := batchFilesToStage(ctx, rootPath, relativePaths)
 	if err != nil {
-		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, fmt.Errorf("prepare parallel archive staging: %w", err))
+		return false, rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, err)
 	}
-	if parallel {
-		if _, err := runGitWithInput(ctx, rootPath, nil, indexInfo, "update-index", "-z", "--index-info"); err != nil {
-			return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, fmt.Errorf("merge parallel archive staging: %w", err))
-		}
-	} else if _, err := runGit(ctx, rootPath, append([]string{"--literal-pathspecs", "add", "-A", "--"}, relativePaths...)...); err != nil {
-		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, fmt.Errorf("stage completed archive batch: %w", err))
+	files = filter.FilterPaths(files)
+	if len(files) == 0 {
+		return false, nil
+	}
+	if err := stageGitPaths(ctx, rootPath, files, hasPreviousHead); err != nil {
+		return false, rollbackBatchCommit(rootPath, files, previousStates, hasPreviousHead, fmt.Errorf("stage completed archive batch: %w", err))
+	}
+	hasChanges, err := hasStagedGitChanges(ctx, rootPath)
+	if err != nil {
+		return false, rollbackBatchCommit(rootPath, files, previousStates, hasPreviousHead, err)
+	}
+	if !hasChanges {
+		return false, nil
 	}
 	if _, err := runGit(ctx, rootPath, "commit", "--quiet", "-m", message); err != nil {
-		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, fmt.Errorf("commit completed archive batch: %w", err))
+		return false, rollbackBatchCommit(rootPath, files, previousStates, hasPreviousHead, fmt.Errorf("commit completed archive batch: %w", err))
 	}
-	return nil
+	return true, nil
 }
 
 func rollbackBatchCommit(rootPath string, paths []string, previousStates []previousBatchState, hasPreviousHead bool, cause error) error {
@@ -341,16 +402,39 @@ func ensureCleanGitIndex(ctx context.Context, root string) error {
 	return fmt.Errorf("check archive Git index: %w", err)
 }
 
-func ensureStagedGitChanges(ctx context.Context, root string) error {
+func stageGitPaths(ctx context.Context, root string, paths []string, hasHead bool) error {
+	indexInfo, parallel, err := parallelBatchIndexInfo(ctx, root, paths, hasHead)
+	if err != nil {
+		return fmt.Errorf("prepare parallel archive staging: %w", err)
+	}
+	if parallel {
+		if _, err := runGitWithInput(ctx, root, nil, indexInfo, "update-index", "-z", "--index-info"); err != nil {
+			return fmt.Errorf("merge parallel archive staging: %w", err)
+		}
+		return nil
+	}
+	var pathspecs bytes.Buffer
+	for _, path := range paths {
+		pathspecs.WriteString(path)
+		pathspecs.WriteByte(0)
+	}
+	if _, err := runGitWithInput(ctx, root, nil, pathspecs.Bytes(),
+		"--literal-pathspecs", "add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func hasStagedGitChanges(ctx context.Context, root string) (bool, error) {
 	_, err := runGit(ctx, root, "diff", "--cached", "--quiet", "--exit-code")
 	if err == nil {
-		return fmt.Errorf("completed page archive produced no staged Git changes")
+		return false, nil
 	}
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) && exitError.ExitCode() == 1 {
-		return nil
+		return true, nil
 	}
-	return fmt.Errorf("verify staged page archive: %w", err)
+	return false, fmt.Errorf("verify staged archive changes: %w", err)
 }
 
 func relativeGitPaths(root string, paths []string) ([]string, error) {
