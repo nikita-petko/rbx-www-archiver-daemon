@@ -50,7 +50,7 @@ func TestDiscoverRespectsReferenceLimit(t *testing.T) {
 func TestScanJavaScriptFindsNestedBundlesAndSourceMaps(t *testing.T) {
 	content := []byte(`
 		import("./chunks/async.js");
-		var worker = "/workers/render.mjs";
+		var worker = new Worker("/workers/render.mjs");
 		//# sourceMappingURL=../maps/main.js.map
 		/*# sourceMappingURL=main-inline.js.map */
 	`)
@@ -77,7 +77,7 @@ func TestScanJavaScriptIgnoresModuleKeysAndNonURLFragments(t *testing.T) {
 		var debug = {fileName:"/Users/developer/src/widget.js"};
 		var library = "cdn.example.test/vendor/library.js";
 		var part = prefix.concat("/api.js");
-		var worker = "/workers/render.mjs";
+		var worker = new Worker("/workers/render.mjs");
 		import("./local.js");
 		import("chunk.js");
 		require("../other.js");
@@ -87,11 +87,34 @@ func TestScanJavaScriptIgnoresModuleKeysAndNonURLFragments(t *testing.T) {
 	if !got.Truncated || strings.Join(got.Bundles, ",") != "/workers/render.mjs,./local.js,chunk.js" {
 		t.Fatalf("nested bundle refs = %#v; want three real references and truncation", got)
 	}
+
 	full := ScanJavaScript(content, 10)
 	if full.Truncated || strings.Join(full.Bundles, ",") != "/workers/render.mjs,./local.js,chunk.js,../other.js" {
 		t.Fatalf("nested bundle refs = %#v; want only actual URL references", full)
 	}
 	if strings.Join(full.SourceMaps, ",") != "app.js.map" {
 		t.Fatalf("source-map refs = %#v", full.SourceMaps)
+	}
+}
+
+func TestScanJavaScriptUsesLiteralLoadReferences(t *testing.T) {
+	content := []byte(`
+		var filenames = ["/init.js", "/main.min.js"];
+		filename.indexOf("/captcha.js");
+		var endpoint = host + "/index.js";
+		var modules = {"../../node_modules/tslib/tslib.es6.mjs": function() {}};
+		var internal = r("../../node_modules/tslib/tslib.es6.mjs");
+		loadScript("roblox", roblox_domains.www + "/js/roblox.js", callback);
+		import("./dynamic.js");
+		import("./chunk-" + name + ".js");
+		import "side-effect.js";
+		import widget from "./widget.js";
+		new Worker("/worker.js");
+		script.src = "/script.js";
+	`)
+	got := ScanJavaScript(content, 20)
+	want := "./dynamic.js,side-effect.js,./widget.js,/worker.js,/script.js"
+	if got.Truncated || strings.Join(got.Bundles, ",") != want {
+		t.Fatalf("nested bundle refs = %#v; want %s", got, want)
 	}
 }

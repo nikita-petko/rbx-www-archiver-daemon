@@ -18,16 +18,17 @@ type layoutMove struct {
 }
 
 type PreparedLayoutRun struct {
-	root          string
-	staging       string
-	mode          LayoutMode
-	moves         []layoutMove
-	checks        []string
-	published     int
-	Metadata      PageMetadata
-	State         PageState
-	sourceStaging string
-	sourceMode    SourceLayoutMode
+	root             string
+	staging          string
+	mode             LayoutMode
+	moves            []layoutMove
+	checks           []string
+	published        int
+	Metadata         PageMetadata
+	State            PageState
+	SourceTreeReused bool
+	sourceStaging    string
+	sourceMode       SourceLayoutMode
 }
 
 func PrepareLayoutRun(root string, mode LayoutMode, metadata PageMetadata, rawHTML []byte, sources []RecoveredSource, previous *PageState, complete bool) (_ *PreparedLayoutRun, err error) {
@@ -115,11 +116,26 @@ func PrepareLayoutRunWithSourceLayout(root string, mode LayoutMode, metadata Pag
 			return nil, err
 		}
 		sourcePath := layoutSourcesPath(mode, metadata.CrawlID)
-		stagedSources, err := writeSourcesAt(staging, sourcePath, combined, sourceMode)
+		var existingSources string
+		if mode == LayoutGit && sourceMode == SourceLayoutSourcesOnly {
+			info, statErr := os.Lstat(filepath.Join(root, "sources"))
+			if statErr != nil && !os.IsNotExist(statErr) {
+				return nil, fmt.Errorf("check existing source parent: %w", statErr)
+			}
+			if statErr == nil && info.IsDir() {
+				existingSources = filepath.Join(root, sourcePath)
+			}
+		}
+		stagedSources, reused, err := writeSourcesAtReusing(staging, sourcePath, combined, sourceMode, existingSources)
 		if err != nil {
 			return nil, err
 		}
-		prepared.add(stagedSources, sourcePath)
+		if reused {
+			prepared.checks = append(prepared.checks, existingSources)
+		} else {
+			prepared.add(stagedSources, sourcePath)
+		}
+		prepared.SourceTreeReused = reused
 		prepared.sourceStaging = stagedSources
 		metadata.SourceTreePath = filepath.ToSlash(sourcePath)
 

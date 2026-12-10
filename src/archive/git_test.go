@@ -85,6 +85,80 @@ func TestCommitPageRunRollsBackStateAndIndexOnCommitFailure(t *testing.T) {
 	}
 }
 
+func TestCheckArchivePathsCleanBatchesAndProtectsChanges(t *testing.T) {
+	for _, kind := range []string{"clean", "modified", "deleted", "untracked", "ignored"} {
+		t.Run(kind, func(t *testing.T) {
+			setTestGitIdentity(t)
+			root := t.TempDir()
+			runGitTest(t, root, "init", "--quiet")
+			tracked := filepath.Join(root, "special[1].js")
+			if err := os.WriteFile(tracked, []byte("original"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("ignored.js\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitTest(t, root, "add", "--all")
+			runGitTest(t, root, "commit", "--quiet", "-m", "initial")
+
+			var paths []string
+			for i := 0; i < 129; i++ {
+				paths = append(paths, tracked)
+			}
+			switch kind {
+			case "modified":
+				if err := os.WriteFile(tracked, []byte("changed"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			case "deleted":
+				if err := os.Remove(tracked); err != nil {
+					t.Fatal(err)
+				}
+			case "untracked", "ignored":
+				extra := filepath.Join(root, kind+".js")
+				if err := os.WriteFile(extra, []byte("user data"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				paths = append(paths, extra)
+			}
+			err := CheckArchivePathsClean(context.Background(), root, paths)
+			if (err == nil) != (kind == "clean") {
+				t.Fatalf("CheckArchivePathsClean() error = %v for %s", err, kind)
+			}
+		})
+	}
+}
+
+func TestCheckArchivePathsCleanDetectsDeletedDirectoryInLaterBatch(t *testing.T) {
+	setTestGitIdentity(t)
+	root := t.TempDir()
+	runGitTest(t, root, "init", "--quiet")
+	dir := filepath.Join(root, "deleted[1]")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "tracked.js")
+	if err := os.WriteFile(file, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, root, "add", "--all")
+	runGitTest(t, root, "commit", "--quiet", "-m", "initial")
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	paths := make([]string, 128)
+	for i := range paths {
+		paths[i] = filepath.Join(root, "not-tracked")
+	}
+	paths = append(paths, dir)
+	if err := CheckArchivePathsClean(context.Background(), root, paths); err == nil {
+		t.Fatal("expected deleted tracked directory to be rejected")
+	}
+}
+
 func setTestGitIdentity(t *testing.T) {
 	t.Helper()
 	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")

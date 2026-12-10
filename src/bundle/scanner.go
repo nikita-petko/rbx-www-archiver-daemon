@@ -7,9 +7,9 @@ import (
 
 var (
 	javascriptURLPattern  = regexp.MustCompile(`(?i)["']((?:(?:https?:)?//|/|\./|\.\./)?[^"'\\\s]+\.m?js(?:\?[^"'\\\s]*)?)["']`)
-	jsFilenameField       = regexp.MustCompile(`(?i)(?:^|[,{])\s*(?:["']?filename["']?)\s*:\s*$`)
-	jsConcatArgument      = regexp.MustCompile(`\.concat\s*\([^()]*$`)
 	jsLiteralImport       = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_$])(?:import|require|Worker|SharedWorker|importScripts)\s*\(\s*$`)
+	jsScriptSource        = regexp.MustCompile(`\.\s*src\s*=\s*$`)
+	jsStaticImport        = regexp.MustCompile(`(?:^|[;{}\r\n])\s*import\s+(?:[a-zA-Z0-9_$*{},\s]+\s+from\s+)?$`)
 	sourceMapLinePattern  = regexp.MustCompile(`(?m)//[#@]\s*sourceMappingURL\s*=\s*([^\s]+)`)
 	sourceMapBlockPattern = regexp.MustCompile(`/\*[#@]\s*sourceMappingURL\s*=\s*([^*]+)\*/`)
 )
@@ -55,7 +55,7 @@ func uniqueBundleMatches(content []byte, limit int) ([]string, bool) {
 		end := offset + location[1]
 		value := string(content[offset+location[2] : offset+location[3]])
 		offset = end
-		if !isBundleReference(content, start, end, value) {
+		if !isBundleReference(content, start, end) {
 			continue
 		}
 		if _, exists := seen[value]; exists {
@@ -70,24 +70,16 @@ func uniqueBundleMatches(content []byte, limit int) ([]string, bool) {
 	return results, false
 }
 
-func isBundleReference(content []byte, start, end int, value string) bool {
+func isBundleReference(content []byte, start, end int) bool {
 	for end < len(content) && (content[end] == ' ' || content[end] == '\t' || content[end] == '\r' || content[end] == '\n') {
 		end++
 	}
-	if end < len(content) && content[end] == ':' {
+	if end < len(content) && (content[end] == ':' || content[end] == '+' || content[end] == '.') {
 		return false
 	}
 	contextStart := max(0, start-256)
 	prefix := content[contextStart:start]
-	if jsFilenameField.Match(prefix) || jsConcatArgument.Match(prefix) {
-		return false
-	}
-	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, "./") ||
-		strings.HasPrefix(value, "../") || strings.HasPrefix(strings.ToLower(value), "https://") ||
-		strings.HasPrefix(strings.ToLower(value), "http://") {
-		return true
-	}
-	return jsLiteralImport.Match(prefix)
+	return jsLiteralImport.Match(prefix) || jsScriptSource.Match(prefix) || jsStaticImport.Match(prefix)
 }
 
 func uniqueMatches(pattern *regexp.Regexp, content []byte, limit int) ([]string, bool) {

@@ -29,6 +29,7 @@ func CheckArchivePathsClean(ctx context.Context, root string, paths []string) er
 	if err := ensureCleanGitIndex(ctx, rootPath); err != nil {
 		return err
 	}
+	var existing, missing []string
 	for _, path := range paths {
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(rootPath, path)
@@ -39,24 +40,37 @@ func CheckArchivePathsClean(ctx context.Context, root string, paths []string) er
 		}
 		relative = filepath.ToSlash(relative)
 		if _, err := os.Lstat(path); os.IsNotExist(err) {
-			tracked, err := runGit(ctx, rootPath, "ls-files", "--", relative)
-			if err != nil {
-				return fmt.Errorf("check tracked archive path: %w", err)
-			}
-			if len(bytes.TrimSpace(tracked)) != 0 {
-				return fmt.Errorf("archive path has uncommitted deletions; refusing to overwrite it")
-			}
+			missing = append(missing, relative)
 			continue
 		} else if err != nil {
 			return fmt.Errorf("check archive path: %w", err)
 		}
-		status, err := runGit(ctx, rootPath, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", relative)
+		existing = append(existing, relative)
+	}
+	const batchSize = 128
+	for len(missing) > 0 {
+		count := min(batchSize, len(missing))
+		args := append([]string{"--literal-pathspecs", "ls-files", "--"}, missing[:count]...)
+		tracked, err := runGit(ctx, rootPath, args...)
+		if err != nil {
+			return fmt.Errorf("check tracked archive path: %w", err)
+		}
+		if len(bytes.TrimSpace(tracked)) != 0 {
+			return fmt.Errorf("archive path has uncommitted deletions; refusing to overwrite it")
+		}
+		missing = missing[count:]
+	}
+	for len(existing) > 0 {
+		count := min(batchSize, len(existing))
+		args := append([]string{"--literal-pathspecs", "status", "--porcelain", "--untracked-files=all", "--ignored", "--"}, existing[:count]...)
+		status, err := runGit(ctx, rootPath, args...)
 		if err != nil {
 			return fmt.Errorf("check archive worktree: %w", err)
 		}
 		if len(bytes.TrimSpace(status)) != 0 {
 			return fmt.Errorf("archive path has uncommitted or ignored changes; refusing to overwrite it")
 		}
+		existing = existing[count:]
 	}
 	return nil
 }

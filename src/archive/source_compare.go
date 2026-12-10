@@ -41,10 +41,7 @@ func (run *PreparedLayoutRun) SourceTreeChanged(ctx context.Context) (bool, erro
 	if len(statePaths) == 0 {
 		return true, nil
 	}
-	newFiles, err := sourceFileDigests(ctx, run.sourceStaging, run.sourceMode)
-	if err != nil {
-		return false, fmt.Errorf("compare staged source tree: %w", err)
-	}
+	var newFiles map[string][sha256.Size]byte
 	for _, statePath := range statePaths {
 		data, err := runGit(ctx, run.root, "show", "HEAD:"+statePath)
 		if err != nil {
@@ -77,6 +74,15 @@ func (run *PreparedLayoutRun) SourceTreeChanged(ctx context.Context) (bool, erro
 		}
 		if previousMode != run.sourceMode {
 			continue
+		}
+		if filepath.Clean(previous) == filepath.Clean(run.sourceStaging) {
+			return false, nil
+		}
+		if newFiles == nil {
+			newFiles, err = sourceFileDigests(ctx, run.sourceStaging, run.sourceMode)
+			if err != nil {
+				return false, fmt.Errorf("compare staged source tree: %w", err)
+			}
 		}
 		oldFiles, err := sourceFileDigests(ctx, previous, previousMode)
 		if err != nil {

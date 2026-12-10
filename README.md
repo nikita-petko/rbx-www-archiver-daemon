@@ -115,6 +115,12 @@ go run -mod=vendor main.go \
 
 The checked-in configuration targets production (`www.roblox.com`) and maps
 concrete routes and profiles to their expected page identities.
+Each registry page has one `key` and a nonempty `profiles` array, for example
+`"profiles": ["unauthenticated", "authenticated"]`. Each listed profile
+produces a separate crawl and archive state. Other page settings apply to all
+listed profiles. Page-name map entries likewise use `profiles`; entries for the
+same URL can specify different names for disjoint profiles. Replace the former
+`access_profile` field with `profiles` in both configuration files.
 `--page-keys` and `--access-profiles` (or `PAGE_KEYS` and
 `ACCESS_PROFILES`) accept comma-separated values. An empty page-key list
 selects all enabled pages matching the chosen profiles. Omitted profiles
@@ -134,6 +140,16 @@ validators, and response limit kept separate. The shared cache holds at most
 1,024 entries and 50 MiB; each page still applies its own capture limits.
 Each page response is logged to the console with its registry key, profile,
 and HTTP status; requests that fail before a response are logged separately.
+During a crawl, an interactive Linux or macOS terminal with a usable `TERM`
+shows a progress bar on its bottom row. The percentage is an approximate
+estimate combining page completion with bundle and source-map processing;
+it can decrease as more work is discovered. Completed page counts include
+failures, and bundle and source-map reference totals grow during discovery.
+The display also distinguishes pages waiting for publication from the page
+currently publishing,
+HTTP fetches and batch cache reuse when terminal width permits. It is disabled
+for redirected output and unsupported terminals, leaving ordinary logs intact.
+On narrower terminals, `B` and `M` denote bundle and source-map references.
 At the end of each batch, default-level logs summarize elapsed time (including
 profile selection and authentication), page outcomes and identities, HTTP
 responses, snapshots and changes, asset and source-map outcomes, truncation,
@@ -144,9 +160,16 @@ operations. Per-page asset budget requests and bytes can count a shared
 response more than once, as can the content-byte totals for bundles, maps,
 sources, and misc assets. HTML bytes count page bodies read, not headers or
 authentication traffic. A preflight failure is summarized separately.
-The asset allowlist includes `www.roblox.com`, `js.rbxcdn.com`,
-`css.rbxcdn.com`, and `sourcemaps.rbxcdn.com`; add other explicitly authorized
-asset hosts to `config/page-registry.json` as needed.
+The timing summary reports sums of per-page wall times for page reads, capture,
+publication-lock waits, preparation, Git checks, source comparison, publication,
+commit/state updates, sync, and cleanup. These phases can include CPU, network,
+and filesystem work; overlapping pages can make totals exceed batch elapsed time.
+Domain allowlists accept exact hosts, `*.example.com` (any subdomain, but not
+the apex), or `*` (any host). The production asset allowlist uses `*`, allowing
+HTTP(S) assets and redirects to any host, including private or local addresses;
+use narrower patterns when that access is not intended. The page allowlist
+remains restricted to `www.roblox.com`. Authenticated requests retain their
+HTTPS and cookie/redirect restrictions.
 The configured source-map host mapping replaces the obsolete
 `sourcemaps.rbxcdn.com` endpoint with the approved `js.rbxcdn.com` endpoint,
 preserving path and query. Both hosts must be allowlisted; mappings apply only
@@ -196,8 +219,9 @@ contents at each path. Distinct contents for the same path are kept alongside
 the original as, for example, `file.<short-sha256>.ts`. The un-suffixed
 version is selected deterministically by content hash, so it can change when
 the set of versions changes. Hashes are lengthened if needed to avoid path
-collisions; file/directory conflicts also require a suffixed filename. Sources
-are still combined from the latest successful contribution of each page/profile,
+collisions; file/directory conflicts also require a suffixed filename. In Git
+layout, an identical combined tree is reused instead of rewritten for each page.
+Sources are still combined from the latest successful contribution of each page/profile,
 not every historical crawl, and provenance remains in the contribution state.
 
 Incomplete runs do not update successful state or the combined source tree;
@@ -225,6 +249,13 @@ are the uppercase flag names with underscores. URLs for JavaScript outside the
 asset allowlist are recorded as excluded, not fetched, and do not by themselves
 make the run incomplete. Invalid URLs, permitted-asset failures, and truncated
 captures still prevent success.
+Recursive JavaScript discovery follows literal imports, `require`, workers,
+`importScripts`, and `.src` assignments. It does not infer URLs from arbitrary
+strings or concatenated expressions, so dynamically constructed URLs may be missed.
+Inline `data:` source maps are decoded without a network request, subject to the
+per-asset size and source-map count limits. Their decoded bytes are archived
+alongside the bundle; metadata and source provenance identify each data URL as
+`inline:sha256:<digest>` to avoid duplicating its contents.
 
 For diagnostics, add `-v=51` for page-run, capture, and Git lifecycle logs;
 `-v=52` adds per-asset and source-map results; `-v=53` adds HTTP attempts,
@@ -232,26 +263,17 @@ response codes, and retry decisions. The default verbosity is 50. Diagnostic
 URL labels include the host and a short URL hash, not the path, query, headers,
 or response body.
 
-The following production routes are not crawl targets until concrete values
-are supplied in both configuration files:
-
-| Route | Expected identity | Profiles |
-| --- | --- | --- |
-| `/charts/{chartName}` | `GameCarousel` | both |
-| `/games/{gameId}[/{seoName}]` | `GameDetail` | both |
-| `/communities/{groupId}[/{seoName}]` | `GroupDetails` | both |
-| `/users/{userId}[/profile]` | `Profile` | both |
-| `/users/{userId}/favourites` | `Favourites` | both |
-| `/users/{userId}/friends` | `Friends` | both |
-| `/users/{userId}/inventory` | `Inventory` | both |
-| `/events/{eventId}` | `VirtualEventDetails` | both |
-| `/catalog/{assetId}[/{seoName}]` | `CatalogItem` | both |
-| `/badge/{badgeId}[/{seoName}]` | `badge` | both |
-| `/discover?keyword={keyword}` | `Games` | both |
-
-The parameterless `/charts` and authenticated own-user routes
+The production registry includes concrete game, community, user, event, catalog,
+badge, and keyword-search routes for both profiles. The ID-based profile route
+uses `/users/<id>/profile`; optional SEO names are omitted and redirects are
+followed. It also includes bundle, developer-product, game-pass, and private-server
+examples. Pages with empty or absent internal names are archived as misc pages;
+bundle discovery still runs. The gift-card landing page uses private source maps.
+A specific `/charts/{chartName}` is not configured; the parameterless
+`/charts` and authenticated own-user routes
 `/users/profile`, `/users/friends`, and `/users/inventory` are already
-configured. Unknown spotlight names redirect to `/request-error?code=404`;
+configured. The registry uses `/spotlight/horror` as a representative of
+the otherwise identical spotlight pages. Unknown spotlight names redirect to `/request-error?code=404`;
 fallback responses may have an empty page identity. As with all non-200
 responses, actual HTTP 404 responses are failures, not successful snapshots.
 Staging (`www.sitetest1.robloxlabs.com`) and development

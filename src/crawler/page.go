@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	nethttp "net/http"
 	"net/url"
 	"os"
@@ -37,6 +39,7 @@ type RunOptions struct {
 	LayoutMode               archive.LayoutMode
 	SourceLayout             archive.SourceLayoutMode
 	StartedAt                time.Time
+	Progress                 bool
 }
 
 type CrawlLimits struct {
@@ -103,6 +106,10 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	if len(pages) == 0 {
 		return fmt.Errorf("at least one enabled page is required")
 	}
+	if options.Progress {
+		sharedAssets.progress = startCrawlProgress(len(pages), sharedAssets)
+		defer sharedAssets.progress.close()
+	}
 	warnGitLayoutWithoutGit(options)
 
 	type pageJob struct {
@@ -120,8 +127,21 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 			defer workers.Done()
 			for job := range jobs {
 				stats[job.index].started = true
-				err := runPageWithOptions(ctx, site, job.page, archiveRoot, options, sharedAssets, &stats[job.index])
+				var work *pageProgress
+				if sharedAssets.progress != nil {
+					work = &sharedAssets.progress.pages[job.index]
+					sharedAssets.progress.active.Add(1)
+				}
+				err := runPageWithOptions(ctx, site, job.page, archiveRoot, options, sharedAssets, &stats[job.index], work)
 				stats[job.index].err = err
+				if sharedAssets.progress != nil {
+					work.stage.Store(4)
+					sharedAssets.progress.active.Add(-1)
+					if err != nil {
+						sharedAssets.progress.failed.Add(1)
+					}
+					sharedAssets.progress.completed.Add(1)
+				}
 				if err != nil {
 					runErrors[job.index] = fmt.Errorf("page %q (%s): %w", job.page.Key, job.page.AccessProfile, err)
 				}
@@ -154,12 +174,29 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	stats := make([]pageRunStats, 1)
 	stats[0].started = true
 	sharedAssets := newSharedAssetFetches()
+	var work *pageProgress
 	defer func() {
 		stats[0].err = runErr
 		logRunSummary(started, []registry.Page{page}, stats, sharedAssets, options, 1, runErr)
 	}()
+	if options.Progress {
+		sharedAssets.progress = startCrawlProgress(1, sharedAssets)
+		defer sharedAssets.progress.close()
+		if sharedAssets.progress != nil {
+			work = &sharedAssets.progress.pages[0]
+			sharedAssets.progress.active.Add(1)
+			defer func() {
+				work.stage.Store(4)
+				sharedAssets.progress.active.Add(-1)
+				if runErr != nil {
+					sharedAssets.progress.failed.Add(1)
+				}
+				sharedAssets.progress.completed.Add(1)
+			}()
+		}
+	}
 	warnGitLayoutWithoutGit(options)
-	return runPageWithOptions(ctx, site, page, archiveRoot, options, sharedAssets, &stats[0])
+	return runPageWithOptions(ctx, site, page, archiveRoot, options, sharedAssets, &stats[0], work)
 }
 
 func warnGitLayoutWithoutGit(options RunOptions) {
@@ -168,7 +205,7 @@ func warnGitLayoutWithoutGit(options RunOptions) {
 	}
 }
 
-func runPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions, sharedAssets *sharedAssetFetches, stats *pageRunStats) (runErr error) {
+func runPageWithOptions(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, options RunOptions, sharedAssets *sharedAssetFetches, stats *pageRunStats, work *pageProgress) (runErr error) {
 	unlock := lockPageRun(page)
 	defer unlock()
 
@@ -242,6 +279,8 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return err
 	}
 
+	stopPageRead := measureDuration(&stats.pageReadTime)
+	defer stopPageRead()
 	response, err := crawlerhttp.DoWithRedirectPolicy(
 		ctx,
 		nethttp.MethodGet,
@@ -284,6 +323,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	}
 
 	rawHTML, err := io.ReadAll(io.LimitReader(response.Body, maxPageResponseBytes+1))
+	stopPageRead()
 	stats.pageBytes = int64(len(rawHTML))
 	if err != nil {
 		return fmt.Errorf("read page %q response: %w", page.Key, err)
@@ -292,6 +332,8 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return fmt.Errorf("page %q response exceeds %d bytes", page.Key, maxPageResponseBytes)
 	}
 
+	stopCapture := measureDuration(&stats.captureTime)
+	defer stopCapture()
 	parsedHTML, err := html.Parse(rawHTML)
 	if err != nil {
 		return fmt.Errorf("parse page %q HTML: %w", page.Key, err)
@@ -345,6 +387,8 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 
 	budget := newAssetCaptureBudget(limits)
 	budget.shared = sharedAssets
+	budget.progress = sharedAssets.progress
+	budget.work = work
 	bundles, recoveredSources, bundleCaptureTruncated := captureBundles(ctx, site, page, response.Request.URL, headers, bundleReferences, budget, archiveRoot, previousState)
 	metadata.Bundles = bundles
 	metadata.BundleCaptureTruncated = bundleCaptureTruncated || bundleDiscoveryTruncated
@@ -359,6 +403,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		metadata.MiscAssetCaptureStatus = "not_applicable"
 	}
 	stats.capture(metadata, recoveredSources, budget)
+	stopCapture()
 	glog.V(51).Infof("Capture finished page=%q profile=%s crawl=%s bundles=%d bundle_status=%s source_tree_status=%s sources=%d misc_assets=%d misc_status=%s requests=%d bytes=%d", page.Key, page.AccessProfile, metadata.CrawlID, len(bundles), metadata.BundleCaptureStatus, metadata.SourceTreeStatus, len(recoveredSources), len(metadata.MiscAssets), metadata.MiscAssetCaptureStatus, budget.requests, budget.totalBytes)
 	if glog.V(52) {
 		for _, captured := range bundles {
@@ -377,17 +422,36 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	if err := os.MkdirAll(archiveRoot, 0755); err != nil {
 		return fmt.Errorf("create archive root: %w", err)
 	}
+	if sharedAssets.progress != nil {
+		work.stage.Store(3)
+		sharedAssets.progress.waiting.Add(1)
+	}
+	stopWait := measureDuration(&stats.publicationWaitTime)
 	publicationUnlock, err := lockArchiveGitRun(archiveRoot)
+	stopWait()
+	if sharedAssets.progress != nil {
+		sharedAssets.progress.waiting.Add(-1)
+	}
 	if err != nil {
 		return fmt.Errorf("lock archive publication: %w", err)
 	}
+	if sharedAssets.progress != nil {
+		sharedAssets.progress.publishing.Add(1)
+		defer sharedAssets.progress.publishing.Add(-1)
+	}
 	defer publicationUnlock()
+	stopPrepare := measureDuration(&stats.prepareTime)
 	prepared, err := archive.PrepareLayoutRunWithSourceLayout(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete, options.SourceLayout)
+	stopPrepare()
 	if err != nil {
 		return fmt.Errorf("prepare page archive: %w", err)
 	}
+	stats.sourceTreePrepared = complete
+	stats.sourceTreeReused = prepared.SourceTreeReused
 	published := false
 	defer func() {
+		stopCleanup := measureDuration(&stats.cleanupTime)
+		defer stopCleanup()
 		if err := prepared.Finish(published); err != nil {
 			stats.finalizationFailed = true
 			runErr = errors.Join(runErr, err)
@@ -399,12 +463,17 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		return err
 	}
 	if options.GitIntegrationEnabled && complete {
-		if err := archive.CheckArchivePathsClean(ctx, archiveRoot, prepared.CheckPaths()); err != nil {
+		stopGitCheck := measureDuration(&stats.gitCheckTime)
+		err := archive.CheckArchivePathsClean(ctx, archiveRoot, prepared.CheckPaths())
+		stopGitCheck()
+		if err != nil {
 			return fmt.Errorf("check archive before update: %w", err)
 		}
 		signals := prepared.Metadata.ChangeSignals
 		if previousState != nil && previousState.LayoutMode == mode && signals.Changed != nil && !*signals.Changed {
+			stopCompare := measureDuration(&stats.sourceCompareTime)
 			changed, err := prepared.SourceTreeChanged(ctx)
+			stopCompare()
 			if err != nil {
 				return fmt.Errorf("compare combined source tree: %w", err)
 			}
@@ -422,7 +491,10 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 			}
 		}
 	}
-	if err := prepared.Publish(); err != nil {
+	stopPublish := measureDuration(&stats.publishTime)
+	err = prepared.Publish()
+	stopPublish()
+	if err != nil {
 		return fmt.Errorf("publish page archive: %w", err)
 	}
 	glog.V(51).Infof("Page snapshot written page=%q profile=%s crawl=%s layout=%s", page.Key, page.AccessProfile, metadata.CrawlID, mode)
@@ -440,7 +512,10 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	if options.GitIntegrationEnabled {
 		glog.V(51).Infof("Local Git commit starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 		message := fmt.Sprintf("Archive page %s (%s) crawl %s", page.Key, page.AccessProfile, metadata.CrawlID)
-		if err := archive.CommitPageRun(ctx, archiveRoot, message, prepared.Paths(), nextState); err != nil {
+		stopCommit := measureDuration(&stats.commitStateTime)
+		err := archive.CommitPageRun(ctx, archiveRoot, message, prepared.Paths(), nextState)
+		stopCommit()
+		if err != nil {
 			return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)
 		}
 		stats.gitCommit = true
@@ -449,9 +524,13 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		if options.GitHubIntegrationEnabled {
 			syncGitHub(ctx, archiveRoot, options.GitHubConfig, page, metadata.CrawlID, stats)
 		}
-	} else if err := archive.WritePageState(archiveRoot, nextState); err != nil {
-		return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
 	} else {
+		stopState := measureDuration(&stats.commitStateTime)
+		err := archive.WritePageState(archiveRoot, nextState)
+		stopState()
+		if err != nil {
+			return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
+		}
 		published = true
 	}
 
@@ -459,6 +538,8 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 }
 
 func syncGitHub(ctx context.Context, archiveRoot string, config archive.GitHubConfig, page registry.Page, crawlID string, stats *pageRunStats) {
+	stopSync := measureDuration(&stats.syncTime)
+	defer stopSync()
 	glog.V(51).Infof("GitHub sync starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, crawlID)
 	status := archive.GitHubSyncStatus{
 		RegistryKey: page.Key, AccessProfile: page.AccessProfile, CrawlID: crawlID,
@@ -576,6 +657,8 @@ type assetCaptureBudget struct {
 	fetched    map[string]fetchedResource
 	inflight   map[string]bool
 	shared     *sharedAssetFetches
+	progress   *crawlProgress
+	work       *pageProgress
 	limits     CrawlLimits
 }
 
@@ -690,16 +773,27 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		}
 		queued[key] = len(queue)
 		queue = append(queue, item)
+		if budget.progress != nil {
+			budget.progress.bundles.Add(1)
+			budget.work.bundles.Add(1)
+		}
 	}
 
 	for _, reference := range references {
 		item := bundleWorkItem{reference: reference, referringPages: []string{pageReference}}
 		addReference(item)
 	}
+	if budget.work != nil {
+		budget.work.stage.Store(1)
+	}
 
 	sourceMapReferences := make([][]string, 0, len(queue))
 	batchEnd := 0
 	for index := 0; index < len(queue); index++ {
+		if index > 0 && budget.progress != nil {
+			budget.progress.bundleDone.Add(1)
+			budget.work.bundleDone.Add(1)
+		}
 		if index == batchEnd {
 			batchEnd = len(queue)
 			var jobs []assetFetchJob
@@ -881,6 +975,17 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 			}
 		}
 		sourceMapReferences = append(sourceMapReferences, discoveredSourceMaps)
+		if budget.progress != nil {
+			budget.progress.maps.Add(int64(len(discoveredSourceMaps)))
+			budget.work.maps.Add(int64(len(discoveredSourceMaps)))
+		}
+	}
+	if len(queue) > 0 && budget.progress != nil {
+		budget.progress.bundleDone.Add(1)
+		budget.work.bundleDone.Add(1)
+	}
+	if budget.work != nil {
+		budget.work.stage.Store(2)
 	}
 
 	recoveredSources := make([]archive.RecoveredSource, 0)
@@ -927,21 +1032,34 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		if baseURL == nil {
 			baseURL, _ = url.Parse(bundleMetadata.URL)
 		}
-		for _, rawMapURL := range references {
-			resolvedMapURL, resolveErr := normalizeBundleURL(baseURL, rawMapURL)
-			if resolveErr != nil {
-				bundleMapsComplete = false
-				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
-					URL: rawMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
-					Error: "invalid or unsupported source-map URL",
-				})
-				continue
+		for mapIndex, rawMapURL := range references {
+			if mapIndex > 0 && budget.progress != nil {
+				budget.progress.mapDone.Add(1)
+				budget.work.mapDone.Add(1)
+			}
+			inline := len(rawMapURL) >= len("data:") && strings.EqualFold(rawMapURL[:len("data:")], "data:")
+			var resolvedMapURL, retrievalURL string
+			if inline {
+				digest := sha256.Sum256([]byte(rawMapURL))
+				resolvedMapURL = "inline:sha256:" + hex.EncodeToString(digest[:])
+				retrievalURL = resolvedMapURL
+			} else {
+				var resolveErr error
+				resolvedMapURL, resolveErr = normalizeBundleURL(baseURL, rawMapURL)
+				if resolveErr != nil {
+					bundleMapsComplete = false
+					bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
+						URL: rawMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
+						Error: "invalid or unsupported source-map URL",
+					})
+					continue
+				}
 			}
 			if _, exists := seenMaps[resolvedMapURL]; exists {
 				continue
 			}
 			seenMaps[resolvedMapURL] = struct{}{}
-			if !site.AllowsAssetURL(resolvedMapURL) {
+			if !inline && !site.AllowsAssetURL(resolvedMapURL) {
 				bundleMapsComplete = false
 				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
 					URL: resolvedMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
@@ -950,7 +1068,7 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				continue
 			}
 			mapURL, _ := url.Parse(resolvedMapURL)
-			if page.AccessProfile == registry.Authenticated && mapURL.Scheme != "https" {
+			if !inline && page.AccessProfile == registry.Authenticated && mapURL.Scheme != "https" {
 				bundleMapsComplete = false
 				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
 					URL: resolvedMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
@@ -958,14 +1076,17 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				})
 				continue
 			}
-			retrievalURL, retrievalErr := site.SourceMapRetrievalURL(resolvedMapURL)
-			if retrievalErr != nil {
-				bundleMapsComplete = false
-				bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
-					URL: resolvedMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
-					Error: retrievalErr.Error(),
-				})
-				continue
+			if !inline {
+				var retrievalErr error
+				retrievalURL, retrievalErr = site.SourceMapRetrievalURL(resolvedMapURL)
+				if retrievalErr != nil {
+					bundleMapsComplete = false
+					bundleMetadata.SourceMaps = append(bundleMetadata.SourceMaps, archive.SourceMapMetadata{
+						URL: resolvedMapURL, FetchStatus: "rejected", ParseStatus: "not_attempted",
+						Error: retrievalErr.Error(),
+					})
+					continue
+				}
 			}
 			if retrievalURL != resolvedMapURL && bool(glog.V(52)) {
 				glog.Infof("Source map mapping original_%s retrieval_%s", crawlerhttp.DescribeTarget(resolvedMapURL), crawlerhttp.DescribeTarget(retrievalURL))
@@ -981,7 +1102,12 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 					truncated = true
 				} else {
 					sourceMapRequests++
-					resource := fetchAsset(ctx, site, page, pageURL, pageHeaders, retrievalURL, budget, nil)
+					var resource fetchedResource
+					if inline {
+						resource = decodeInlineSourceMap(rawMapURL, budget.limits.MaxAssetResponseBytes)
+					} else {
+						resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, retrievalURL, budget, nil)
+					}
 					if resource.Status == "skipped" {
 						truncated = true
 					}
@@ -1027,6 +1153,10 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				})
 			}
 		}
+		if budget.progress != nil {
+			budget.progress.mapDone.Add(1)
+			budget.work.mapDone.Add(1)
+		}
 		if bundleMapsComplete {
 			bundleMetadata.SourceMapStatus = "complete"
 		} else {
@@ -1034,6 +1164,46 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		}
 	}
 	return bundles, recoveredSources, truncated
+}
+
+func decodeInlineSourceMap(rawURL string, limit int64) fetchedResource {
+	resource := fetchedResource{Status: "failed", Error: "inline source-map data URL is invalid"}
+	header, payload, ok := strings.Cut(rawURL[len("data:"):], ",")
+	if !ok {
+		return resource
+	}
+	encoded := len(header) >= len(";base64") && strings.EqualFold(header[len(header)-len(";base64"):], ";base64")
+	if encoded {
+		header = header[:len(header)-len(";base64")]
+	}
+	if header == "" || strings.HasPrefix(header, ";") {
+		header = "text/plain" + header
+	}
+	contentType, _, err := mime.ParseMediaType(header)
+	if err != nil {
+		return resource
+	}
+	unescaped, err := url.PathUnescape(payload)
+	if err != nil {
+		return resource
+	}
+	var reader io.Reader = strings.NewReader(unescaped)
+	if encoded {
+		reader = base64.NewDecoder(base64.StdEncoding, reader)
+	}
+	content, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return resource
+	}
+	if int64(len(content)) > limit {
+		resource.Error = "inline source map exceeded the configured size limit"
+		return resource
+	}
+	resource.Status = "archived"
+	resource.Error = ""
+	resource.ContentType = contentType
+	resource.Content = content
+	return resource
 }
 
 func sourceTreeStatus(bundles []archive.BundleMetadata, sources []archive.RecoveredSource) string {

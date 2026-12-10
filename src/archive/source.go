@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -72,8 +73,13 @@ func WriteSources(root, registryKey, accessProfile, crawlID string, sources []Re
 }
 
 func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource, mode SourceLayoutMode) (string, error) {
+	target, _, err := writeSourcesAtReusing(root, relativeTarget, sources, mode, "")
+	return target, err
+}
+
+func writeSourcesAtReusing(root, relativeTarget string, sources []RecoveredSource, mode SourceLayoutMode, existing string) (string, bool, error) {
 	if err := mode.Validate(); err != nil {
-		return "", err
+		return "", false, err
 	}
 	groups := make(map[string]map[string]*recoveredSourceGroup)
 	for _, source := range sources {
@@ -87,43 +93,38 @@ func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource, mode
 		group := groups[canonicalPath][digestHex]
 		if group == nil {
 			group = &recoveredSourceGroup{
-				path:          canonicalPath,
-				originalPaths: make(map[string]struct{}),
-				content:       content,
-				digest:        digestHex,
-				provenance:    make(map[SourceProvenance]struct{}),
+				path:    canonicalPath,
+				content: content,
+				digest:  digestHex,
+			}
+			if mode != SourceLayoutSourcesOnly {
+				group.originalPaths = make(map[string]struct{})
+				group.provenance = make(map[SourceProvenance]struct{})
 			}
 			groups[canonicalPath][digestHex] = group
 		}
-		group.originalPaths[source.Path] = struct{}{}
-		group.provenance[SourceProvenance{
-			SourceMapURL:  source.SourceMapURL,
-			BundleURL:     source.BundleURL,
-			BundleName:    source.BundleName,
-			RegistryKey:   source.RegistryKey,
-			AccessProfile: source.AccessProfile,
-		}] = struct{}{}
+		if mode != SourceLayoutSourcesOnly {
+			group.originalPaths[source.Path] = struct{}{}
+			group.provenance[SourceProvenance{
+				SourceMapURL:  source.SourceMapURL,
+				BundleURL:     source.BundleURL,
+				BundleName:    source.BundleName,
+				RegistryKey:   source.RegistryKey,
+				AccessProfile: source.AccessProfile,
+			}] = struct{}{}
+		}
 	}
 
 	rootPath, err := filepath.Abs(root)
 	if err != nil {
-		return "", fmt.Errorf("resolve archive root: %w", err)
+		return "", false, fmt.Errorf("resolve archive root: %w", err)
 	}
 	target := filepath.Join(rootPath, relativeTarget)
-	parent := filepath.Dir(target)
-	if err := os.MkdirAll(parent, 0755); err != nil {
-		return "", fmt.Errorf("create recovered-source directory: %w", err)
-	}
 	if _, err := os.Lstat(target); err == nil {
-		return "", fmt.Errorf("recovered-source tree already exists at %q", target)
+		return "", false, fmt.Errorf("recovered-source tree already exists at %q", target)
 	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("check recovered-source tree path: %w", err)
+		return "", false, fmt.Errorf("check recovered-source tree path: %w", err)
 	}
-	staging, err := os.MkdirTemp(parent, ".sources-pending-")
-	if err != nil {
-		return "", fmt.Errorf("stage recovered-source tree: %w", err)
-	}
-	defer os.RemoveAll(staging)
 
 	paths := make([]string, 0, len(groups))
 	for sourcePath := range groups {
@@ -141,6 +142,11 @@ func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource, mode
 		}
 	}
 	metadata := make([]RecoveredSourceMetadata, 0)
+	type sourceFile struct {
+		path  string
+		group *recoveredSourceGroup
+	}
+	var files []sourceFile
 	for _, sourcePath := range paths {
 		versions := groups[sourcePath]
 		digests := make([]string, 0, len(versions))
@@ -166,29 +172,65 @@ func writeSourcesAt(root, relativeTarget string, sources []RecoveredSource, mode
 				)
 			}
 			group.archivePath = filepath.ToSlash(filepath.Join(relativeTarget, relativePath))
-			if err := writeSyncedFile(filepath.Join(staging, relativePath), group.content); err != nil {
-				return "", fmt.Errorf("write recovered source %q: %w", sourcePath, err)
-			}
+			files = append(files, sourceFile{path: relativePath, group: group})
 			if mode != SourceLayoutSourcesOnly {
 				metadata = append(metadata, recoveredSourceMetadata(group))
 			}
 		}
 	}
 
+	if existing != "" && mode == SourceLayoutSourcesOnly {
+		info, err := os.Lstat(existing)
+		if err != nil && !os.IsNotExist(err) {
+			return "", false, fmt.Errorf("check existing source tree: %w", err)
+		}
+		if err == nil && info.IsDir() {
+			digests, err := sourceFileDigests(context.Background(), existing, mode)
+			if err != nil {
+				return "", false, fmt.Errorf("compare existing source tree: %w", err)
+			}
+			same := len(digests) == len(files)
+			for _, file := range files {
+				digest, ok := digests[filepath.ToSlash(file.path)]
+				if !ok || hex.EncodeToString(digest[:]) != file.group.digest {
+					same = false
+					break
+				}
+			}
+			if same {
+				return existing, true, nil
+			}
+		}
+	}
+
+	parent := filepath.Dir(target)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return "", false, fmt.Errorf("create recovered-source directory: %w", err)
+	}
+	staging, err := os.MkdirTemp(parent, ".sources-pending-")
+	if err != nil {
+		return "", false, fmt.Errorf("stage recovered-source tree: %w", err)
+	}
+	defer os.RemoveAll(staging)
+	for _, file := range files {
+		if err := writeSyncedFile(filepath.Join(staging, file.path), file.group.content); err != nil {
+			return "", false, fmt.Errorf("write recovered source %q: %w", file.group.path, err)
+		}
+	}
 	if mode != SourceLayoutSourcesOnly {
 		index, err := json.MarshalIndent(metadata, "", "  ")
 		if err != nil {
-			return "", fmt.Errorf("encode recovered-source metadata: %w", err)
+			return "", false, fmt.Errorf("encode recovered-source metadata: %w", err)
 		}
 		index = append(index, '\n')
 		if err := writeSyncedFile(filepath.Join(staging, "metadata.json"), index); err != nil {
-			return "", fmt.Errorf("write recovered-source metadata: %w", err)
+			return "", false, fmt.Errorf("write recovered-source metadata: %w", err)
 		}
 	}
 	if err := os.Rename(staging, target); err != nil {
-		return "", fmt.Errorf("publish recovered-source tree: %w", err)
+		return "", false, fmt.Errorf("publish recovered-source tree: %w", err)
 	}
-	return target, nil
+	return target, false, nil
 }
 
 func sourceConflictPath(sourcePath, digest string, reserved, directories map[string]bool) string {

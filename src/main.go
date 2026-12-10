@@ -39,7 +39,7 @@ func main() {
 	if err != nil {
 		glog.Fatalf("Error loading page registry: %v", err)
 	}
-	glog.Infof("Loaded page registry: %d configured pages, %d enabled", len(pageRegistry.Pages()), len(pageRegistry.EnabledPages()))
+	glog.Infof("Loaded page registry: %d configured page/profile runs, %d enabled", len(pageRegistry.Pages()), len(pageRegistry.EnabledPages()))
 	if *flags.MaxConcurrency < 1 {
 		glog.Fatalf("--max-concurrency must be greater than zero")
 	}
@@ -67,6 +67,7 @@ func main() {
 		}
 		return crawler.RunPagesWithOptions(ctx, pageRegistry, pages, *flags.ArchiveRoot, crawler.RunOptions{
 			StartedAt:                started,
+			Progress:                 true,
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
 			LayoutMode:               mode,

@@ -32,6 +32,7 @@ type sharedAssetFetches struct {
 	readBytes int64
 	cacheHits int
 	joined    int
+	progress  *crawlProgress
 }
 
 func newSharedAssetFetches() *sharedAssetFetches {

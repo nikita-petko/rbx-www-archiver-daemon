@@ -233,6 +233,74 @@ func TestSourcesOnlyPreservesIncompleteArtifacts(t *testing.T) {
 	}
 }
 
+func TestGitSourcesOnlyReusesUnchangedCombinedTree(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		change    bool
+		extra     bool
+		wantReuse bool
+	}{
+		{name: "unchanged", wantReuse: true},
+		{name: "changed source", change: true},
+		{name: "extra file", extra: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			sourcePath := filepath.Join("sources", "current")
+			sources := []RecoveredSource{{Path: "src/a.ts", Content: "source"}}
+			existing, err := writeSourcesAt(root, sourcePath, sources, SourceLayoutSourcesOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.change {
+				sources[0].Content = "changed"
+			}
+			if tt.extra {
+				if err := os.WriteFile(filepath.Join(existing, "extra.ts"), []byte("extra"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			metadata := PageMetadata{
+				CrawlID: "run", RegistryKey: "page", AccessProfile: "unauthenticated",
+				IdentityClassification: IdentityMisc, SourceTreeStatus: "complete",
+			}
+			prepared, err := PrepareLayoutRunWithSourceLayout(root, LayoutGit, metadata, []byte("<html></html>"),
+				sources, nil, true, SourceLayoutSourcesOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := prepared.Finish(false); err != nil {
+					t.Fatal(err)
+				}
+			}()
+			foundMove := false
+			for _, target := range prepared.Paths() {
+				if target == existing {
+					foundMove = true
+				}
+			}
+			if foundMove == tt.wantReuse {
+				t.Fatalf("source tree in publication paths = %t; want reuse %t", foundMove, tt.wantReuse)
+			}
+			if tt.wantReuse {
+				if prepared.sourceStaging != existing {
+					t.Fatalf("reused source tree = %q; want %q", prepared.sourceStaging, existing)
+				}
+				foundCheck := false
+				for _, path := range prepared.CheckPaths() {
+					if path == existing {
+						foundCheck = true
+					}
+				}
+				if !foundCheck {
+					t.Fatal("reused source tree must still be checked for uncommitted changes")
+				}
+			}
+		})
+	}
+}
+
 func TestCombinedSourcesIncludesOtherLatestContributionsAndLegacySnapshots(t *testing.T) {
 	root := t.TempDir()
 	state := testPageState("run-1")

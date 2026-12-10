@@ -23,12 +23,23 @@ type Definition struct {
 	AllowedPageDomains    []string               `json:"allowed_page_domains"`
 	AllowedAssetDomains   []string               `json:"allowed_asset_domains"`
 	SourceMapHostMappings []SourceMapHostMapping `json:"source_map_host_mappings,omitempty"`
-	Pages                 []Page                 `json:"pages"`
+	Pages                 []PageDefinition       `json:"pages"`
 }
 
 type SourceMapHostMapping struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+}
+
+type PageDefinition struct {
+	Key                     string   `json:"key"`
+	URL                     string   `json:"url"`
+	Profiles                []string `json:"profiles"`
+	ExpectedControlPageName string   `json:"expected_control_page_name,omitempty"`
+	Locale                  string   `json:"locale,omitempty"`
+	Enabled                 *bool    `json:"enabled,omitempty"`
+	ArchiveMiscAssets       bool     `json:"archive_misc_assets,omitempty"`
+	Note                    string   `json:"note,omitempty"`
 }
 
 type Page struct {
@@ -51,9 +62,9 @@ type PageNameMap struct {
 }
 
 type PageNameEntry struct {
-	URL                     string `json:"url"`
-	AccessProfile           string `json:"access_profile"`
-	ExpectedControlPageName string `json:"expected_control_page_name"`
+	URL                     string   `json:"url"`
+	Profiles                []string `json:"profiles"`
+	ExpectedControlPageName string   `json:"expected_control_page_name"`
 }
 
 type Registry struct {
@@ -81,7 +92,6 @@ func Load(definitionPath, pageNameMapPath string) (*Registry, error) {
 
 func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 	registry := &Registry{
-		pages:               append([]Page(nil), definition.Pages...),
 		allowedPageDomains:  make(map[string]struct{}, len(definition.AllowedPageDomains)),
 		allowedAssetDomains: make(map[string]struct{}, len(definition.AllowedAssetDomains)),
 		sourceMapHosts:      make(map[string]string, len(definition.SourceMapHostMappings)),
@@ -104,10 +114,10 @@ func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid source-map mapping destination: %w", err)
 		}
-		if _, ok := registry.allowedAssetDomains[from]; !ok {
+		if !allowedDomainHost(from, registry.allowedAssetDomains) {
 			return nil, fmt.Errorf("source-map mapping source %q is not in the asset-domain allowlist", from)
 		}
-		if _, ok := registry.allowedAssetDomains[to]; !ok {
+		if !allowedDomainHost(to, registry.allowedAssetDomains) {
 			return nil, fmt.Errorf("source-map mapping destination %q is not in the asset-domain allowlist", to)
 		}
 		if from == to {
@@ -127,49 +137,68 @@ func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 
 	pagesByRoute := make(map[string]Page, len(definition.Pages))
 	pageKeys := make(map[string]struct{}, len(definition.Pages))
-	for i, page := range registry.pages {
-		if !pageKeyPattern.MatchString(page.Key) {
-			return nil, fmt.Errorf("page %d has invalid key %q", i, page.Key)
+	for i, configured := range definition.Pages {
+		if !pageKeyPattern.MatchString(configured.Key) {
+			return nil, fmt.Errorf("page %d has invalid key %q", i, configured.Key)
 		}
-		pageKey := routeKey(page.Key, page.AccessProfile)
-		if _, exists := pageKeys[pageKey]; exists {
-			return nil, fmt.Errorf("duplicate page key %q for access profile %q", page.Key, page.AccessProfile)
+		if _, exists := pageKeys[configured.Key]; exists {
+			return nil, fmt.Errorf("duplicate page key %q", configured.Key)
 		}
-		pageKeys[pageKey] = struct{}{}
-
-		if err := validateAccessProfile(page.AccessProfile); err != nil {
-			return nil, fmt.Errorf("page %q: %w", page.Key, err)
+		pageKeys[configured.Key] = struct{}{}
+		if len(configured.Profiles) == 0 {
+			return nil, fmt.Errorf("page %q must specify at least one profile", configured.Key)
 		}
-		if err := validatePageURL(page.URL, registry.pageBaseURL, registry.allowedPageDomains); err != nil {
-			return nil, fmt.Errorf("page %q: %w", page.Key, err)
+		if err := validatePageURL(configured.URL, registry.pageBaseURL, registry.allowedPageDomains); err != nil {
+			return nil, fmt.Errorf("page %q: %w", configured.Key, err)
 		}
-		routeKey := routeKey(page.URL, page.AccessProfile)
-		if previous, exists := pagesByRoute[routeKey]; exists {
-			return nil, fmt.Errorf("pages %q and %q configure the same URL and access profile", previous.Key, page.Key)
+		seenProfiles := make(map[string]struct{}, len(configured.Profiles))
+		for _, profile := range configured.Profiles {
+			if err := validateAccessProfile(profile); err != nil {
+				return nil, fmt.Errorf("page %q: %w", configured.Key, err)
+			}
+			if _, exists := seenProfiles[profile]; exists {
+				return nil, fmt.Errorf("page %q has duplicate profile %q", configured.Key, profile)
+			}
+			seenProfiles[profile] = struct{}{}
+			page := Page{
+				Key: configured.Key, URL: configured.URL, AccessProfile: profile,
+				ExpectedControlPageName: configured.ExpectedControlPageName,
+				Locale:                  configured.Locale, Enabled: configured.Enabled,
+				ArchiveMiscAssets: configured.ArchiveMiscAssets, Note: configured.Note,
+			}
+			key := routeKey(page.URL, page.AccessProfile)
+			if previous, exists := pagesByRoute[key]; exists {
+				return nil, fmt.Errorf("pages %q and %q configure the same URL and access profile", previous.Key, page.Key)
+			}
+			pagesByRoute[key] = page
+			registry.pages = append(registry.pages, copyPage(page))
 		}
-		pagesByRoute[routeKey] = page
 	}
 
 	for i, entry := range pageNames.Entries {
-		if err := validateAccessProfile(entry.AccessProfile); err != nil {
-			return nil, fmt.Errorf("page-name map entry %d: %w", i, err)
+		if len(entry.Profiles) == 0 {
+			return nil, fmt.Errorf("page-name map entry %d must specify at least one profile", i)
 		}
 		if strings.TrimSpace(entry.ExpectedControlPageName) == "" {
 			return nil, fmt.Errorf("page-name map entry %d has an empty expected control-page name", i)
 		}
-
-		key := routeKey(entry.URL, entry.AccessProfile)
-		page, exists := pagesByRoute[key]
-		if !exists {
-			return nil, fmt.Errorf("page-name map entry %d does not match a configured page URL and access profile", i)
+		for _, profile := range entry.Profiles {
+			if err := validateAccessProfile(profile); err != nil {
+				return nil, fmt.Errorf("page-name map entry %d: %w", i, err)
+			}
+			key := routeKey(entry.URL, profile)
+			page, exists := pagesByRoute[key]
+			if !exists {
+				return nil, fmt.Errorf("page-name map entry %d does not match a configured page URL and access profile %q", i, profile)
+			}
+			if _, exists := registry.expectedPageNames[key]; exists {
+				return nil, fmt.Errorf("duplicate page-name map entry for %q and access profile %q", entry.URL, profile)
+			}
+			if page.ExpectedControlPageName != "" && page.ExpectedControlPageName != entry.ExpectedControlPageName {
+				return nil, fmt.Errorf("page %q has conflicting expected control-page names %q and %q", page.Key, page.ExpectedControlPageName, entry.ExpectedControlPageName)
+			}
+			registry.expectedPageNames[key] = entry.ExpectedControlPageName
 		}
-		if _, exists := registry.expectedPageNames[key]; exists {
-			return nil, fmt.Errorf("duplicate page-name map entry for %q and access profile %q", entry.URL, entry.AccessProfile)
-		}
-		if page.ExpectedControlPageName != "" && page.ExpectedControlPageName != entry.ExpectedControlPageName {
-			return nil, fmt.Errorf("page %q has conflicting expected control-page names %q and %q", page.Key, page.ExpectedControlPageName, entry.ExpectedControlPageName)
-		}
-		registry.expectedPageNames[key] = entry.ExpectedControlPageName
 	}
 
 	for _, page := range registry.pages {
@@ -334,9 +363,21 @@ func decodeFile(path string, target any) error {
 func parseDomains(domains []string) (map[string]struct{}, error) {
 	parsed := make(map[string]struct{}, len(domains))
 	for _, domain := range domains {
-		normalized, err := normalizeDomain(domain)
-		if err != nil {
-			return nil, err
+		var normalized string
+		if domain == "*" {
+			normalized = domain
+		} else if strings.HasPrefix(domain, "*.") {
+			suffix, err := normalizeDomain(domain[2:])
+			if err != nil || net.ParseIP(suffix) != nil {
+				return nil, fmt.Errorf("invalid wildcard hostname %q", domain)
+			}
+			normalized = "*." + suffix
+		} else {
+			var err error
+			normalized, err = normalizeDomain(domain)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if _, exists := parsed[normalized]; exists {
 			return nil, fmt.Errorf("duplicate domain %q", domain)
@@ -436,9 +477,37 @@ func allowedURLHost(rawURL string, allowedDomains map[string]struct{}) bool {
 	if parsed.Scheme != "https" && parsed.Scheme != "http" {
 		return false
 	}
-	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
-	_, ok := allowedDomains[host]
-	return ok
+	if _, ok := allowedDomains["*"]; ok {
+		return true
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if net.ParseIP(host) == nil {
+		host, err = normalizeDomain(host)
+		if err != nil {
+			return false
+		}
+	}
+	return allowedDomainHost(host, allowedDomains)
+}
+
+func allowedDomainHost(host string, allowedDomains map[string]struct{}) bool {
+	if _, ok := allowedDomains["*"]; ok {
+		return true
+	}
+	if _, ok := allowedDomains[host]; ok {
+		return true
+	}
+	for i := strings.IndexByte(host, '.'); i >= 0; {
+		if _, ok := allowedDomains["*."+host[i+1:]]; ok {
+			return true
+		}
+		next := strings.IndexByte(host[i+1:], '.')
+		if next < 0 {
+			break
+		}
+		i += next + 1
+	}
+	return false
 }
 
 func routeKey(rawURL, accessProfile string) string {

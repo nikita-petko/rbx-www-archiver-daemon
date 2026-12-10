@@ -4,10 +4,7 @@
     "www.roblox.com"
   ],
   "allowed_asset_domains": [
-    "www.roblox.com",
-    "js.rbxcdn.com",
-    "css.rbxcdn.com",
-    "sourcemaps.rbxcdn.com"
+    "*"
   ],
   "source_map_host_mappings": [
     {
@@ -19,347 +16,402 @@
     {
       "key": "landing",
       "url": "/",
-      "access_profile": "unauthenticated"
+      "profiles": [
+        "unauthenticated"
+      ]
     },
     {
       "key": "login",
       "url": "/login",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "login",
-      "url": "/login",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "newlogin",
-      "url": "/newlogin",
-      "access_profile": "unauthenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "newlogin",
       "url": "/newlogin",
-      "access_profile": "authenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "create-account",
       "url": "/CreateAccount",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "create-account",
-      "url": "/CreateAccount",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "charts",
-      "url": "/charts",
-      "access_profile": "unauthenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "charts",
       "url": "/charts",
-      "access_profile": "authenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "catalog",
       "url": "/catalog",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "catalog",
-      "url": "/catalog",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "robux",
-      "url": "/upgrades/robux",
-      "access_profile": "unauthenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "robux",
       "url": "/upgrades/robux",
-      "access_profile": "authenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "gift-robux",
       "url": "/gift-robux",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "gift-robux",
-      "url": "/gift-robux",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "shop-gift-cards",
-      "url": "/shopgiftcards",
-      "access_profile": "unauthenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "shop-gift-cards",
       "url": "/shopgiftcards",
-      "access_profile": "authenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "support",
       "url": "/support",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "support",
-      "url": "/support",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "community-search",
-      "url": "/search/communities",
-      "access_profile": "unauthenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "community-search",
       "url": "/search/communities",
-      "access_profile": "authenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "game-detail",
+      "url": "/games/5889263700",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "group-details",
+      "url": "/communities/10729105",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "user-profile",
+      "url": "/users/158190828/profile",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "user-favorites",
+      "url": "/users/158190828/favorites",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "user-friends",
+      "url": "/users/158190828/friends",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "user-inventory",
+      "url": "/users/158190828/inventory",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "event-details",
+      "url": "/events/4211951257207833172",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "catalog-item",
+      "url": "/catalog/7553857867",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "badge",
+      "url": "/badges/161777346211753",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "discover-search",
+      "url": "/discover?keyword=Test",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "spotlight-horror",
       "url": "/spotlight/horror",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-horror",
-      "url": "/spotlight/horror",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-sports",
-      "url": "/spotlight/sports",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-sports",
-      "url": "/spotlight/sports",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-roleplaying-games",
-      "url": "/spotlight/roleplaying-games",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-roleplaying-games",
-      "url": "/spotlight/roleplaying-games",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-first-person-shooters",
-      "url": "/spotlight/first-person-shooters",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-first-person-shooters",
-      "url": "/spotlight/first-person-shooters",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-shooter",
-      "url": "/spotlight/shooter",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-shooter",
-      "url": "/spotlight/shooter",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-puzzle",
-      "url": "/spotlight/puzzle",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-puzzle",
-      "url": "/spotlight/puzzle",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-adventure",
-      "url": "/spotlight/adventure",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-adventure",
-      "url": "/spotlight/adventure",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-strategy",
-      "url": "/spotlight/strategy",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-strategy",
-      "url": "/spotlight/strategy",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-survival",
-      "url": "/spotlight/survival",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-survival",
-      "url": "/spotlight/survival",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-simulation",
-      "url": "/spotlight/simulation",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-simulation",
-      "url": "/spotlight/simulation",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-social",
-      "url": "/spotlight/social",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-social",
-      "url": "/spotlight/social",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-education",
-      "url": "/spotlight/education",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-education",
-      "url": "/spotlight/education",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-obby-platformer",
-      "url": "/spotlight/obby-platformer",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-obby-platformer",
-      "url": "/spotlight/obby-platformer",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-action",
-      "url": "/spotlight/action",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-action",
-      "url": "/spotlight/action",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-party-casual",
-      "url": "/spotlight/party-casual",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-party-casual",
-      "url": "/spotlight/party-casual",
-      "access_profile": "authenticated"
-    },
-    {
-      "key": "spotlight-roleplay-avatar-sim",
-      "url": "/spotlight/roleplay-avatar-sim",
-      "access_profile": "unauthenticated"
-    },
-    {
-      "key": "spotlight-roleplay-avatar-sim",
-      "url": "/spotlight/roleplay-avatar-sim",
-      "access_profile": "authenticated"
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
     },
     {
       "key": "home",
       "url": "/home",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "plus",
       "url": "/plus",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "edit-user-profile",
       "url": "/users/profile/edit",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "avatar",
       "url": "/my/avatar",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "messages",
       "url": "/my/messages",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "trades",
       "url": "/trades",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "cross-device-login-confirm-code",
       "url": "/crossdevicelogin/ConfirmCode",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "help-safety",
       "url": "/help-safety",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "safety-dashboard",
       "url": "/safety-dashboard",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "support-center",
       "url": "/support-center",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "settings",
       "url": "/my/account",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "transactions",
       "url": "/transactions",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "group-configure",
       "url": "/communities/configure",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "own-profile",
       "url": "/users/profile",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "own-friends",
       "url": "/users/friends",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
     },
     {
       "key": "own-inventory",
       "url": "/users/inventory",
-      "access_profile": "authenticated"
+      "profiles": [
+        "authenticated"
+      ]
+    },
+    {
+      "key": "sitemap",
+      "url": "/sitemap",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "redeem",
+      "url": "/redeem",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "user-search",
+      "url": "/search/users",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "roblox-badges",
+      "url": "/info/roblox-badges",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ],
+      "note": "Empty internal page name"
+    },
+    {
+      "key": "illegal-content-reporting",
+      "url": "/illegal-content-reporting",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ],
+      "note": "Empty internal page name"
+    },
+    {
+      "key": "bundle-detail",
+      "url": "/bundles/591",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ],
+      "note": "Redirects to a URL with an SEO name"
+    },
+    {
+      "key": "forgot-credentials",
+      "url": "/login/forgot-password-or-username",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ]
+    },
+    {
+      "key": "challenge-cdn-hybrid",
+      "url": "/challenge/cdn/hybrid",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ],
+      "note": "No internal page name tag"
+    },
+    {
+      "key": "developer-product",
+      "url": "/developer-product/47545/product/45124061",
+      "profiles": [
+        "unauthenticated",
+        "authenticated"
+      ],
+      "note": "Empty internal page name"
+    },
+    {
+      "key": "report-abuse",
+      "url": "/report-abuse",
+      "profiles": [
+        "authenticated"
+      ]
+    },
+    {
+      "key": "community-create",
+      "url": "/communities/create",
+      "profiles": [
+        "authenticated"
+      ]
+    },
+    {
+      "key": "game-pass",
+      "url": "/game-pass/58000",
+      "profiles": [
+        "authenticated"
+      ],
+      "note": "Empty internal page name; redirects to a URL with an SEO name"
+    },
+    {
+      "key": "sponsorships-list",
+      "url": "/sponsorships/list",
+      "profiles": [
+        "authenticated"
+      ]
+    },
+    {
+      "key": "private-server-configure",
+      "url": "/private-server/configure/527154577",
+      "profiles": [
+        "authenticated"
+      ]
     }
   ]
 }

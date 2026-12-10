@@ -31,6 +31,30 @@ func TestProductionConfiguration(t *testing.T) {
 		{"shop-gift-cards", "/shopgiftcards", "ShopGiftCards", both},
 		{"support", "/support", "Support", both},
 		{"community-search", "/search/communities", "GroupSearch", both},
+		{"game-detail", "/games/5889263700", "GameDetail", both},
+		{"group-details", "/communities/10729105", "GroupDetails", both},
+		{"user-profile", "/users/158190828/profile", "Profile", both},
+		{"user-favorites", "/users/158190828/favorites", "Favorites", both},
+		{"user-friends", "/users/158190828/friends", "Friends", both},
+		{"user-inventory", "/users/158190828/inventory", "Inventory", both},
+		{"event-details", "/events/4211951257207833172", "VirtualEventDetails", both},
+		{"catalog-item", "/catalog/7553857867", "CatalogItem", both},
+		{"badge", "/badges/161777346211753", "badge", both},
+		{"discover-search", "/discover?keyword=Test", "Games", both},
+		{"sitemap", "/sitemap", "Sitemap", both},
+		{"redeem", "/redeem", "RedeemGiftCard", both},
+		{"user-search", "/search/users", "PlayerSearch", both},
+		{"roblox-badges", "/info/roblox-badges", "", both},
+		{"illegal-content-reporting", "/illegal-content-reporting", "", both},
+		{"bundle-detail", "/bundles/591", "BundleDetail", both},
+		{"forgot-credentials", "/login/forgot-password-or-username", "ForgotCredentials", both},
+		{"challenge-cdn-hybrid", "/challenge/cdn/hybrid", "", both},
+		{"developer-product", "/developer-product/47545/product/45124061", "", both},
+		{"report-abuse", "/report-abuse", "Abuse Report Platform", auth},
+		{"community-create", "/communities/create", "Create Community", auth},
+		{"game-pass", "/game-pass/58000", "", auth},
+		{"sponsorships-list", "/sponsorships/list", "NativeAdLists", auth},
+		{"private-server-configure", "/private-server/configure/527154577", "ConfigurePrivateServer", auth},
 		{"home", "/home", "Home", auth},
 		{"plus", "/plus", "RobloxSubscription", auth},
 		{"edit-user-profile", "/users/profile/edit", "EditUserProfile", auth},
@@ -48,13 +72,7 @@ func TestProductionConfiguration(t *testing.T) {
 		{"own-friends", "/users/friends", "Friends", auth},
 		{"own-inventory", "/users/inventory", "Inventory", auth},
 	}
-	for _, name := range []string{
-		"horror", "sports", "roleplaying-games", "first-person-shooters",
-		"shooter", "puzzle", "adventure", "strategy", "survival", "simulation",
-		"social", "education", "obby-platformer", "action", "party-casual", "roleplay-avatar-sim",
-	} {
-		targets = append(targets, target{"spotlight-" + name, "/spotlight/" + name, "SduiLandingPage_" + name, both})
-	}
+	targets = append(targets, target{"spotlight-horror", "/spotlight/horror", "SduiLandingPage_horror", both})
 
 	wantCount := 0
 	for _, target := range targets {
@@ -69,8 +87,17 @@ func TestProductionConfiguration(t *testing.T) {
 			if err != nil || resolved != "https://www.roblox.com"+target.route {
 				t.Errorf("PageURL(%q, %q) = %q, %v; want production route %q", target.key, profile, resolved, err, target.route)
 			}
-			if name, ok := site.ExpectedControlPageName(page); !ok || name != target.name {
+			if name, ok := site.ExpectedControlPageName(page); ok != (target.name != "") || name != target.name {
 				t.Errorf("ExpectedControlPageName(%q, %q) = %q, %t; want %q", target.key, profile, name, ok, target.name)
+			}
+		}
+		if len(target.profiles) == 1 {
+			other := Authenticated
+			if target.profiles[0] == Authenticated {
+				other = Unauthenticated
+			}
+			if _, err := site.FindPage(target.key, other); err == nil {
+				t.Errorf("FindPage(%q, %q) unexpectedly succeeded", target.key, other)
 			}
 		}
 	}
@@ -81,16 +108,13 @@ func TestProductionConfiguration(t *testing.T) {
 		t.Error("landing should not be configured for authenticated requests")
 	}
 	if site.AllowsPageURL("https://www.sitetest1.robloxlabs.com/") ||
-		site.AllowsAssetURL("https://www.sitetest3.robloxlabs.com/app.js") {
-		t.Error("staging and development hosts should not be allowlisted in production")
+		site.AllowsPageURL("https://www.sitetest3.robloxlabs.com/") {
+		t.Error("staging and development page hosts should not be allowlisted in production")
 	}
-	for _, host := range []string{"www.roblox.com", "js.rbxcdn.com", "css.rbxcdn.com", "sourcemaps.rbxcdn.com"} {
+	for _, host := range []string{"www.roblox.com", "js.rbxcdn.com", "jsak.rbxcdn.com", "css.rbxcdn.com", "sourcemaps.rbxcdn.com", "other.rbxcdn.com", "cdn.example.test"} {
 		if !site.AllowsAssetURL("https://" + host + "/asset") {
 			t.Errorf("asset host %q should be allowed", host)
 		}
-	}
-	if site.AllowsAssetURL("https://other.rbxcdn.com/asset") {
-		t.Error("unlisted CDN hosts must remain disallowed")
 	}
 	mapped, err := site.SourceMapRetrievalURL("https://sourcemaps.rbxcdn.com/app.js.map?version=1")
 	if err != nil || mapped != "https://js.rbxcdn.com/app.js.map?version=1" {
@@ -102,11 +126,10 @@ func TestSelectPagesExcludesDisabledAndMissingProfiles(t *testing.T) {
 	disabled := false
 	site, err := New(Definition{
 		AllowedPageDomains: []string{"example.com"},
-		Pages: []Page{
-			{Key: "both", URL: "https://example.com/both", AccessProfile: Unauthenticated},
-			{Key: "both", URL: "https://example.com/both", AccessProfile: Authenticated},
-			{Key: "auth", URL: "https://example.com/auth", AccessProfile: Authenticated},
-			{Key: "disabled", URL: "https://example.com/disabled", AccessProfile: Unauthenticated, Enabled: &disabled},
+		Pages: []PageDefinition{
+			{Key: "both", URL: "https://example.com/both", Profiles: []string{Unauthenticated, Authenticated}},
+			{Key: "auth", URL: "https://example.com/auth", Profiles: []string{Authenticated}},
+			{Key: "disabled", URL: "https://example.com/disabled", Profiles: []string{Unauthenticated}, Enabled: &disabled},
 		},
 	}, PageNameMap{})
 	if err != nil {
@@ -131,15 +154,15 @@ func TestNewResolvesRoutesAndValidatesExactHosts(t *testing.T) {
 		PageBaseURL:         "https://www.roblox.com",
 		AllowedPageDomains:  []string{"WWW.ROBLOX.COM."},
 		AllowedAssetDomains: []string{"www.roblox.com", "images.example.test"},
-		Pages: []Page{{
-			Key:           "home",
-			URL:           "/home",
-			AccessProfile: Unauthenticated,
+		Pages: []PageDefinition{{
+			Key:      "home",
+			URL:      "/home",
+			Profiles: []string{Unauthenticated},
 		}},
 	}
 	pageNames := PageNameMap{Entries: []PageNameEntry{{
 		URL:                     "/home",
-		AccessProfile:           Unauthenticated,
+		Profiles:                []string{Unauthenticated},
 		ExpectedControlPageName: "Home",
 	}}}
 
@@ -224,14 +247,100 @@ func TestSourceMapHostMappings(t *testing.T) {
 	}
 }
 
+func TestWildcardDomainAllowlists(t *testing.T) {
+	site, err := New(Definition{
+		PageBaseURL:         "https://www.example.test",
+		AllowedPageDomains:  []string{"*.Example.TEST."},
+		AllowedAssetDomains: []string{"*.rbxcdn.com", "exact.example.test"},
+		SourceMapHostMappings: []SourceMapHostMapping{
+			{From: "sourcemaps.rbxcdn.com", To: "js.rbxcdn.com"},
+		},
+		Pages: []PageDefinition{{Key: "home", URL: "/", Profiles: []string{Unauthenticated}}},
+	}, PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		url  string
+		want bool
+	}{
+		{"https://js.rbxcdn.com/app.js", true},
+		{"https://nested.js.RBXCDN.com./app.js", true},
+		{"https://exact.example.test/app.js", true},
+		{"https://rbxcdn.com/app.js", false},
+		{"https://evilrbxcdn.com/app.js", false},
+		{"https://js.rbxcdn.com.evil.test/app.js", false},
+		{"https://user@js.rbxcdn.com/app.js", false},
+		{"https://js.rbxcdn.com/app.js#fragment", false},
+	} {
+		if got := site.AllowsAssetURL(test.url); got != test.want {
+			t.Errorf("AllowsAssetURL(%q) = %t; want %t", test.url, got, test.want)
+		}
+	}
+	if !site.AllowsPageURL("https://a.b.example.test/") || site.AllowsPageURL("https://example.test/") {
+		t.Error("page wildcard should match subdomains but not the apex")
+	}
+	mapped, err := site.SourceMapRetrievalURL("https://sourcemaps.rbxcdn.com/app.map")
+	if err != nil || mapped != "https://js.rbxcdn.com/app.map" {
+		t.Fatalf("wildcard source-map mapping = %q, %v", mapped, err)
+	}
+}
+
+func TestAnyHostWildcard(t *testing.T) {
+	site, err := New(Definition{
+		AllowedPageDomains:  []string{"www.example.test"},
+		AllowedAssetDomains: []string{"*"},
+		SourceMapHostMappings: []SourceMapHostMapping{
+			{From: "old.example.test", To: "new.example.test"},
+		},
+	}, PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		url  string
+		want bool
+	}{
+		{"https://cdn.other.test/app.js", true},
+		{"http://127.0.0.1/app.js", true},
+		{"http://[::1]/app.js", true},
+		{"ftp://cdn.other.test/app.js", false},
+		{"https://user@cdn.other.test/app.js", false},
+		{"https://cdn.other.test/app.js#fragment", false},
+		{"https://host_with_underscore/app.js", true},
+	} {
+		if got := site.AllowsAssetURL(test.url); got != test.want {
+			t.Errorf("AllowsAssetURL(%q) = %t; want %t", test.url, got, test.want)
+		}
+	}
+	if site.AllowsPageURL("https://cdn.other.test/") {
+		t.Error("asset wildcard must not broaden the page allowlist")
+	}
+	mapped, err := site.SourceMapRetrievalURL("https://old.example.test/app.map")
+	if err != nil || mapped != "https://new.example.test/app.map" {
+		t.Fatalf("any-host source-map mapping = %q, %v", mapped, err)
+	}
+}
+
+func TestRejectsInvalidDomainWildcards(t *testing.T) {
+	for _, pattern := range []string{"", "*. ", "*.", "*.*.example.test", "foo.*.example.test", "*example.test", "https://*.example.test", "*.127.0.0.1"} {
+		if _, err := New(Definition{AllowedAssetDomains: []string{pattern}}, PageNameMap{}); err == nil {
+			t.Errorf("New() accepted invalid wildcard %q", pattern)
+		}
+	}
+	if _, err := New(Definition{AllowedAssetDomains: []string{"*.Example.test", "*.example.test."}}, PageNameMap{}); err == nil {
+		t.Error("New() accepted duplicate normalized wildcard patterns")
+	}
+}
+
 func TestNewRejectsInvalidRegistryRelationships(t *testing.T) {
 	base := Definition{
 		AllowedPageDomains:  []string{"www.roblox.com"},
 		AllowedAssetDomains: []string{"www.roblox.com"},
-		Pages: []Page{{
-			Key:           "home",
-			URL:           "https://www.roblox.com/home",
-			AccessProfile: Unauthenticated,
+		Pages: []PageDefinition{{
+			Key:      "home",
+			URL:      "https://www.roblox.com/home",
+			Profiles: []string{Unauthenticated},
 		}},
 	}
 
@@ -243,31 +352,66 @@ func TestNewRejectsInvalidRegistryRelationships(t *testing.T) {
 	}{
 		{
 			name:       "disallowed page host",
-			definition: Definition{Pages: []Page{{Key: "home", URL: "https://evil.test/", AccessProfile: Unauthenticated}}},
+			definition: Definition{Pages: []PageDefinition{{Key: "home", URL: "https://evil.test/", Profiles: []string{Unauthenticated}}}},
 			wantErr:    "page-domain allowlist",
 		},
 		{
 			name: "invalid profile",
 			definition: Definition{
 				AllowedPageDomains: base.AllowedPageDomains,
-				Pages:              []Page{{Key: "home", URL: "https://www.roblox.com/", AccessProfile: "admin"}},
+				Pages:              []PageDefinition{{Key: "home", URL: "https://www.roblox.com/", Profiles: []string{"admin"}}},
 			},
 			wantErr: "invalid access profile",
 		},
 		{
+			name: "missing profiles",
+			definition: Definition{
+				AllowedPageDomains: base.AllowedPageDomains,
+				Pages:              []PageDefinition{{Key: "home", URL: "https://www.roblox.com/"}},
+			},
+			wantErr: "at least one profile",
+		},
+		{
+			name: "duplicate profiles",
+			definition: Definition{
+				AllowedPageDomains: base.AllowedPageDomains,
+				Pages:              []PageDefinition{{Key: "home", URL: "https://www.roblox.com/", Profiles: []string{Unauthenticated, Unauthenticated}}},
+			},
+			wantErr: "duplicate profile",
+		},
+		{
+			name: "duplicate URL and profile",
+			definition: Definition{
+				AllowedPageDomains: base.AllowedPageDomains,
+				Pages: []PageDefinition{
+					{Key: "first", URL: "https://www.roblox.com/", Profiles: []string{Unauthenticated, Authenticated}},
+					{Key: "second", URL: "https://www.roblox.com/", Profiles: []string{Authenticated}},
+				},
+			},
+			wantErr: "same URL and access profile",
+		},
+		{
 			name:       "name map does not match route",
 			definition: base,
-			pageNames:  PageNameMap{Entries: []PageNameEntry{{URL: "/other", AccessProfile: Unauthenticated, ExpectedControlPageName: "Home"}}},
+			pageNames:  PageNameMap{Entries: []PageNameEntry{{URL: "/other", Profiles: []string{Unauthenticated}, ExpectedControlPageName: "Home"}}},
 			wantErr:    "does not match a configured page",
+		},
+		{
+			name:       "name map includes unconfigured profile",
+			definition: base,
+			pageNames: PageNameMap{Entries: []PageNameEntry{{
+				URL: "https://www.roblox.com/home", Profiles: []string{Unauthenticated, Authenticated}, ExpectedControlPageName: "Home",
+			}}},
+			wantErr: "does not match a configured page",
 		},
 		{
 			name: "duplicate page key",
 			definition: Definition{
 				AllowedPageDomains:  base.AllowedPageDomains,
 				AllowedAssetDomains: base.AllowedAssetDomains,
-				Pages: []Page{
-					{Key: "home", URL: "https://www.roblox.com/home", AccessProfile: Unauthenticated},
-					{Key: "home", URL: "https://www.roblox.com/other", AccessProfile: Unauthenticated},
+				Pages: []PageDefinition{
+					{Key: "home", URL: "https://www.roblox.com/home", Profiles: []string{Unauthenticated}},
+					{Key: "home", URL: "https://www.roblox.com/other", Profiles: []string{Authenticated}},
 				},
 			},
 			wantErr: "duplicate page key",
@@ -277,16 +421,16 @@ func TestNewRejectsInvalidRegistryRelationships(t *testing.T) {
 			definition: Definition{
 				AllowedPageDomains:  base.AllowedPageDomains,
 				AllowedAssetDomains: base.AllowedAssetDomains,
-				Pages: []Page{{
+				Pages: []PageDefinition{{
 					Key:                     "home",
 					URL:                     "https://www.roblox.com/home",
-					AccessProfile:           Unauthenticated,
+					Profiles:                []string{Unauthenticated},
 					ExpectedControlPageName: "Home",
 				}},
 			},
 			pageNames: PageNameMap{Entries: []PageNameEntry{{
 				URL:                     "https://www.roblox.com/home",
-				AccessProfile:           Unauthenticated,
+				Profiles:                []string{Unauthenticated},
 				ExpectedControlPageName: "Landing",
 			}}},
 			wantErr: "conflicting expected control-page names",
@@ -317,9 +461,8 @@ func TestSamePageKeyCanUseSeparateAccessProfiles(t *testing.T) {
 	definition := Definition{
 		AllowedPageDomains:  []string{"www.roblox.com"},
 		AllowedAssetDomains: []string{"www.roblox.com"},
-		Pages: []Page{
-			{Key: "home", URL: "https://www.roblox.com/home", AccessProfile: Unauthenticated},
-			{Key: "home", URL: "https://www.roblox.com/home", AccessProfile: Authenticated},
+		Pages: []PageDefinition{
+			{Key: "home", URL: "https://www.roblox.com/home", Profiles: []string{Unauthenticated, Authenticated}},
 		},
 	}
 	got, err := New(definition, PageNameMap{})
@@ -334,6 +477,86 @@ func TestSamePageKeyCanUseSeparateAccessProfiles(t *testing.T) {
 	}
 }
 
+func TestLoadExpandsPageProfiles(t *testing.T) {
+	dir := t.TempDir()
+	registryPath := filepath.Join(dir, "pages.json")
+	pageNamesPath := filepath.Join(dir, "names.json")
+	definition := `{"page_base_url":"https://example.com","allowed_page_domains":["example.com"],
+		"pages":[{"key":"home","url":"/","profiles":["unauthenticated","authenticated"],
+		"locale":"en-US","archive_misc_assets":true,"note":"shared"}]}`
+	names := `{"entries":[
+		{"url":"/","profiles":["unauthenticated"],"expected_control_page_name":"Landing"},
+		{"url":"/","profiles":["authenticated"],"expected_control_page_name":"Home"}]}`
+	if err := os.WriteFile(registryPath, []byte(definition), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pageNamesPath, []byte(names), 0600); err != nil {
+		t.Fatal(err)
+	}
+	site, err := Load(registryPath, pageNamesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(site.Pages()) != 2 {
+		t.Fatalf("page/profile runs = %d; want 2", len(site.Pages()))
+	}
+	for profile, expected := range map[string]string{Unauthenticated: "Landing", Authenticated: "Home"} {
+		page, err := site.FindPage("home", profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Locale != "en-US" || !page.ArchiveMiscAssets || page.Note != "shared" {
+			t.Errorf("shared settings for %s = %#v", profile, page)
+		}
+		if name, ok := site.ExpectedControlPageName(page); !ok || name != expected {
+			t.Errorf("expected name for %s = %q, %t; want %q", profile, name, ok, expected)
+		}
+	}
+}
+
+func TestPageNameProfilesValidation(t *testing.T) {
+	definition := Definition{
+		AllowedPageDomains: []string{"example.com"},
+		Pages: []PageDefinition{{
+			Key: "home", URL: "https://example.com/", Profiles: []string{Unauthenticated, Authenticated},
+		}},
+	}
+	entry := func(profiles ...string) PageNameEntry {
+		return PageNameEntry{URL: "https://example.com/", Profiles: profiles, ExpectedControlPageName: "Home"}
+	}
+	tests := []struct {
+		name    string
+		entries []PageNameEntry
+		wantErr string
+	}{
+		{"missing", []PageNameEntry{entry()}, "at least one profile"},
+		{"invalid", []PageNameEntry{entry("admin")}, "invalid access profile"},
+		{"duplicate in entry", []PageNameEntry{entry(Unauthenticated, Unauthenticated)}, "duplicate page-name map entry"},
+		{"overlap across entries", []PageNameEntry{entry(Unauthenticated, Authenticated), entry(Authenticated)}, "duplicate page-name map entry"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := New(definition, PageNameMap{Entries: tt.entries})
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("New() error = %v; want %q", err, tt.wantErr)
+			}
+		})
+	}
+	site, err := New(definition, PageNameMap{Entries: []PageNameEntry{entry(Unauthenticated, Authenticated)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, profile := range []string{Unauthenticated, Authenticated} {
+		page, err := site.FindPage("home", profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name, ok := site.ExpectedControlPageName(page); !ok || name != "Home" {
+			t.Errorf("name for %s = %q, %t; want Home", profile, name, ok)
+		}
+	}
+}
+
 func TestLoadRejectsUnknownFields(t *testing.T) {
 	dir := t.TempDir()
 	registryPath := filepath.Join(dir, "pages.json")
@@ -341,11 +564,36 @@ func TestLoadRejectsUnknownFields(t *testing.T) {
 	if err := os.WriteFile(registryPath, []byte(`{"pages":[],"unexpected":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := os.WriteFile(pageNamesPath, []byte(`{"entries":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := Load(registryPath, pageNamesPath); err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("Load() error = %v; want unknown-field error", err)
+	}
+}
+
+func TestLoadRejectsLegacyAccessProfile(t *testing.T) {
+	dir := t.TempDir()
+	registryPath := filepath.Join(dir, "pages.json")
+	pageNamesPath := filepath.Join(dir, "names.json")
+	if err := os.WriteFile(registryPath, []byte(`{"pages":[{"key":"home","url":"/","access_profile":"unauthenticated"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pageNamesPath, []byte(`{"entries":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(registryPath, pageNamesPath); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("Load() error = %v; want unknown-field error", err)
+	}
+	if err := os.WriteFile(registryPath, []byte(`{"pages":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pageNamesPath, []byte(`{"entries":[{"url":"/","access_profile":"unauthenticated","expected_control_page_name":"Home"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(registryPath, pageNamesPath); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("Load() page-name map error = %v; want unknown-field error", err)
 	}
 }

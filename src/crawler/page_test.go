@@ -2,6 +2,7 @@ package crawler
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,6 +29,18 @@ func (f testRoundTripper) RoundTrip(request *http.Request) (*http.Response, erro
 	return f(request)
 }
 
+func testPageDefinitions(pages []registry.Page) []registry.PageDefinition {
+	definitions := make([]registry.PageDefinition, 0, len(pages))
+	for _, page := range pages {
+		definitions = append(definitions, registry.PageDefinition{
+			Key: page.Key, URL: page.URL, Profiles: []string{page.AccessProfile},
+			ExpectedControlPageName: page.ExpectedControlPageName, Locale: page.Locale,
+			Enabled: page.Enabled, ArchiveMiscAssets: page.ArchiveMiscAssets, Note: page.Note,
+		})
+	}
+	return definitions
+}
+
 func testRegistry(t *testing.T, pageURL, profile, expectedName string, archiveMiscAssets bool) (*registry.Registry, registry.Page) {
 	t.Helper()
 	parsed, err := url.Parse(pageURL)
@@ -43,13 +56,13 @@ func testRegistry(t *testing.T, pageURL, profile, expectedName string, archiveMi
 	definition := registry.Definition{
 		AllowedPageDomains:  []string{parsed.Hostname()},
 		AllowedAssetDomains: []string{parsed.Hostname()},
-		Pages:               []registry.Page{page},
+		Pages:               testPageDefinitions([]registry.Page{page}),
 	}
 	var pageNames registry.PageNameMap
 	if expectedName != "" {
 		pageNames.Entries = []registry.PageNameEntry{{
 			URL:                     pageURL,
-			AccessProfile:           profile,
+			Profiles:                []string{profile},
 			ExpectedControlPageName: expectedName,
 		}}
 	}
@@ -193,8 +206,11 @@ func TestCrawlSummaryLogging(t *testing.T) {
 			"Bundles:      2 references | 2 observed | 2 available",
 			"Source maps:  2 observed | 2 parsed | 0 unparsed | 2 source observations",
 			fmt.Sprintf("Asset I/O:    2 fetches | %d B read", len(script)+len(sourceMap)),
+			"batch cache hits", "batch in-flight joins",
 			fmt.Sprintf("Page budgets: 4 requests | %d B accounted", 2*(len(script)+len(sourceMap))),
 			fmt.Sprintf("bundles %d B | maps %d B | sources 10 B", 2*len(script), 2*len(sourceMap)),
+			"Source trees: 2 built | 0 reused (complete captures prepared)",
+			"Timing:", "publication wait", "Git checks", "source comparison", "commit/state", "sum of page durations",
 		}, 2, 0},
 		{"failure", []string{"Result:       failed", "2 selected | 2 started | 0 succeeded | 2 failed | 0 canceled | 0 not started", `Page response: "test-page" (profile="unauthenticated"; HTTP 200)`, `Page response: "second" (profile="unauthenticated"; HTTP 403)`, "1 2xx | 0 3xx | 1 4xx", "Snapshots:    1 published | 1 incomplete", "Source maps:  1 observed | 0 parsed | 1 unparsed"}, 2, 0},
 		{"canceled", []string{"Result:       canceled", "2 selected | 1 started | 0 succeeded | 0 failed | 1 canceled | 1 not started", `Page request failed: "test-page" (profile="unauthenticated"; no HTTP response)`}, 0, 1},
@@ -224,6 +240,9 @@ func TestCrawlSummaryLogging(t *testing.T) {
 			if strings.Contains(logs, "query-secret") {
 				t.Errorf("summary exposed a URL query: %s", logs)
 			}
+			if strings.Contains(logs, "\x1b") {
+				t.Errorf("progress escaped into redirected logs: %q", logs)
+			}
 		})
 	}
 }
@@ -243,6 +262,125 @@ func TestFormatSummaryBytes(t *testing.T) {
 		if got := formatBytes(test.bytes); got != test.want {
 			t.Errorf("formatBytes(%d) = %q, want %q", test.bytes, got, test.want)
 		}
+	}
+}
+
+func TestProgressLineUsesPageCompletionAndDynamicCounts(t *testing.T) {
+	line := progressLine(200, 50, 4, 2, 1, 1, 5, 9, 2, 4, 2, 1, 7, 2, 3, 4, 100, 5*time.Second)
+	for _, expected := range []string{"[#####-----] ~50%", "pages 2/4 active 1 fail 1", "bundles 5/9 maps 2/4", "wait 2 publish 1", "fetch 7 active 2 cache 3+4", "100 B", "5s"} {
+		if !strings.Contains(line, expected) {
+			t.Errorf("progress %q missing %q", line, expected)
+		}
+	}
+	if got := progressLine(20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); len(got) > 19 {
+		t.Errorf("progress overflows terminal: %q", got)
+	}
+	compact := progressLine(80, 50, 54, 2, 1, 8, 400, 2000, 100, 500, 7, 1, 7, 2, 3, 4, 100, 5*time.Second)
+	if !strings.Contains(compact, "wait 7 pub 1") || !strings.Contains(compact, "B 400/2000 M 100/500") {
+		t.Errorf("compact progress missing work or publication status: %q", compact)
+	}
+}
+
+func TestPageProgressEstimatesDiscoveredWork(t *testing.T) {
+	var p pageProgress
+	p.bundles.Store(2)
+	p.stage.Store(1)
+	if got := p.percent(); got != 10 {
+		t.Fatalf("initial bundle progress = %d", got)
+	}
+	p.bundleDone.Store(1)
+	if got := p.percent(); got != 32 {
+		t.Fatalf("bundle progress = %d", got)
+	}
+	p.bundles.Store(4)
+	if got := p.percent(); got != 21 {
+		t.Fatalf("bundle progress after discovery = %d", got)
+	}
+	p.maps.Store(2)
+	p.mapDone.Store(1)
+	p.stage.Store(2)
+	if got := p.percent(); got != 67 {
+		t.Fatalf("map progress = %d", got)
+	}
+	p.stage.Store(3)
+	if got := p.percent(); got != 80 {
+		t.Fatalf("publication progress = %d", got)
+	}
+	p.stage.Store(4)
+	if got := p.percent(); got != 100 {
+		t.Fatalf("completed progress = %d", got)
+	}
+}
+
+func TestProgressTracksBundleAndMapWork(t *testing.T) {
+	mapStarted := make(chan struct{})
+	releaseMap := make(chan struct{})
+	var release sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = io.WriteString(w, `<html><head><meta name="page-meta" data-internal-page-name="Home"><script src="/app.js"></script></head></html>`)
+		case "/app.js":
+			_, _ = io.WriteString(w, `//# sourceMappingURL=/app.js.map`)
+		case "/app.js.map":
+			close(mapStarted)
+			<-releaseMap
+			_, _ = io.WriteString(w, `{"version":3,"sources":["app.js"],"sourcesContent":["hello"]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer release.Do(func() { close(releaseMap) })
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	shared := newSharedAssetFetches()
+	progress := &crawlProgress{shared: shared}
+	work := &pageProgress{}
+	shared.progress = progress
+	root := t.TempDir()
+	unlock, err := lockArchiveGitRun(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseLock sync.Once
+	defer releaseLock.Do(unlock)
+	var stats pageRunStats
+	done := make(chan error, 1)
+	go func() {
+		done <- runPageWithOptions(context.Background(), site, page, root, RunOptions{}, shared, &stats, work)
+	}()
+	select {
+	case <-mapStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("source-map request did not start")
+	}
+	if progress.bundles.Load() != 1 || progress.bundleDone.Load() != 1 || progress.maps.Load() != 1 || progress.mapDone.Load() != 0 {
+		t.Errorf("during map fetch: bundles %d/%d maps %d/%d", progress.bundleDone.Load(), progress.bundles.Load(), progress.mapDone.Load(), progress.maps.Load())
+	}
+	if got := work.percent(); got != 55 {
+		t.Errorf("progress during map fetch = %d; want 55", got)
+	}
+	release.Do(func() { close(releaseMap) })
+	deadline := time.After(5 * time.Second)
+	for progress.waiting.Load() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("page did not wait for publication lock")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if progress.publishing.Load() != 0 {
+		t.Fatal("page reported active publication while waiting for the lock")
+	}
+	releaseLock.Do(unlock)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if progress.mapDone.Load() != 1 || progress.waiting.Load() != 0 || progress.publishing.Load() != 0 {
+		t.Errorf("after page: map done %d waiting %d publishing %d", progress.mapDone.Load(), progress.waiting.Load(), progress.publishing.Load())
+	}
+	if stats.publicationWaitTime <= 0 || stats.prepareTime <= 0 || stats.publishTime <= 0 || stats.cleanupTime <= 0 {
+		t.Errorf("publication timings were not recorded: %#v", stats)
 	}
 }
 
@@ -266,6 +404,9 @@ func TestCrawlSummaryLoggingHelper(t *testing.T) {
 			w.Header().Set("Content-Type", "application/javascript")
 			_, _ = w.Write([]byte("//# sourceMappingURL=/app.js.map?token=query-secret\n"))
 		case "/app.js.map":
+			if os.Getenv("ARCHIVER_PROGRESS_PTY_TEST") != "" {
+				time.Sleep(2 * time.Second)
+			}
 			if mode == "failure" {
 				w.WriteHeader(http.StatusForbidden)
 				return
@@ -304,7 +445,7 @@ func TestCrawlSummaryLoggingHelper(t *testing.T) {
 	}
 	var err error
 	root := t.TempDir()
-	options := RunOptions{}
+	options := RunOptions{Progress: true}
 	if mode == "failure-record" {
 		root = filepath.Join(root, "not-a-directory")
 		if err := os.WriteFile(root, []byte("file"), 0600); err != nil {
@@ -507,6 +648,7 @@ func TestExtractPageNameMetaForms(t *testing.T) {
 		wantError string
 	}{
 		{"production", `<head><meta name="page-meta" data-internal-page-name="Landing" /></head>`, "Landing", ""},
+		{"name with spaces", `<head><meta name="page-meta" data-internal-page-name="Abuse Report Platform"></head>`, "Abuse Report Platform", ""},
 		{"case and order", `<HEAD><META DATA-INTERNAL-PAGE-NAME=" Variant " NAME="PAGE-META"></HEAD>`, "Variant", ""},
 		{"unrelated meta", `<head><meta name="description" data-internal-page-name="Wrong"><meta name="page-meta" data-internal-page-name="Home"></head>`, "Home", ""},
 		{"outside head", `<head></head><body><meta name="page-meta" data-internal-page-name="Wrong"></body>`, "", "page-meta element was not found in HTML head"},
@@ -1095,7 +1237,7 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 				{Key: "a", URL: server.URL + "/a", AccessProfile: registry.Unauthenticated},
 				{Key: "b", URL: server.URL + "/b", AccessProfile: registry.Unauthenticated},
 			}
-			site, err := registry.New(registry.Definition{AllowedPageDomains: []string{u.Hostname()}, AllowedAssetDomains: []string{u.Hostname()}, Pages: pages}, registry.PageNameMap{})
+			site, err := registry.New(registry.Definition{AllowedPageDomains: []string{u.Hostname()}, AllowedAssetDomains: []string{u.Hostname()}, Pages: testPageDefinitions(pages)}, registry.PageNameMap{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1309,7 +1451,7 @@ func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 		pages[index] = page
 		pageNames.Entries = append(pageNames.Entries, registry.PageNameEntry{
 			URL:                     page.URL,
-			AccessProfile:           page.AccessProfile,
+			Profiles:                []string{page.AccessProfile},
 			ExpectedControlPageName: "Home",
 		})
 	}
@@ -1320,7 +1462,7 @@ func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 	site, err := registry.New(registry.Definition{
 		AllowedPageDomains:  []string{parsedServerURL.Hostname()},
 		AllowedAssetDomains: []string{parsedServerURL.Hostname()},
-		Pages:               pages,
+		Pages:               testPageDefinitions(pages),
 	}, pageNames)
 	if err != nil {
 		t.Fatal(err)
@@ -1380,7 +1522,7 @@ func TestRunPagesSharesAssetsWithinSecurityBoundaries(t *testing.T) {
 	site, err := registry.New(registry.Definition{
 		AllowedPageDomains:  []string{"www.roblox.com"},
 		AllowedAssetDomains: []string{"js.rbxcdn.com"},
-		Pages:               pages,
+		Pages:               testPageDefinitions(pages),
 	}, registry.PageNameMap{})
 	if err != nil {
 		t.Fatal(err)
@@ -1541,6 +1683,44 @@ func gitTestOutput(t *testing.T, root string, args ...string) []byte {
 		t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, output)
 	}
 	return output
+}
+
+func TestRunPageFetchesWildcardAssetThroughRedirect(t *testing.T) {
+	var requests atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte("window.bundle = true;"))
+	}))
+	defer destination.Close()
+	destinationURL := strings.Replace(destination.URL, "127.0.0.1", "localhost", 1) + "/bundle.js"
+	pageServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bundle.js" {
+			http.Redirect(w, r, destinationURL, http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><head><script src="/bundle.js"></script></head></html>`))
+	}))
+	defer pageServer.Close()
+	page := registry.Page{Key: "test-page", URL: pageServer.URL, AccessProfile: registry.Unauthenticated}
+	site, err := registry.New(registry.Definition{
+		AllowedPageDomains:  []string{"127.0.0.1"},
+		AllowedAssetDomains: []string{"*"},
+		Pages:               testPageDefinitions([]registry.Page{page}),
+	}, registry.PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := RunPage(context.Background(), site, page, root); err != nil {
+		t.Fatal(err)
+	}
+	_, metadata := readSnapshotMetadata(t, root)
+	if requests.Load() != 1 || len(metadata.Bundles) != 1 || metadata.Bundles[0].FetchStatus != "archived" ||
+		metadata.Bundles[0].ResponseURL != destinationURL {
+		t.Fatalf("wildcard redirect requests=%d bundles=%#v", requests.Load(), metadata.Bundles)
+	}
 }
 
 func TestRunPageFetchesAndArchivesOnlyAllowlistedBundles(t *testing.T) {
@@ -1771,6 +1951,105 @@ func TestRunPageRecursivelyArchivesBundlesSourceMapsAndRecoveredSources(t *testi
 	}
 }
 
+func TestRunPageArchivesInlineSourceMaps(t *testing.T) {
+	const sourceMap = `{"version":3,"sources":["src/style.scss"],"sourcesContent":["inline source"],"mappings":""}`
+	base64Map := "data:application/json;base64," + base64.StdEncoding.EncodeToString([]byte(sourceMap))
+	escapedMap := "data:application/json;charset=utf-8," + url.PathEscape(sourceMap)
+	for _, tt := range []struct {
+		name, bundle string
+	}{
+		{"base64", "//# sourceMappingURL=" + base64Map},
+		{"percent encoded", "//# sourceMappingURL=" + escapedMap},
+		{"embedded css", `var css = "style\n/*# sourceMappingURL=` + base64Map + ` */";`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				switch r.URL.Path {
+				case "/":
+					w.Header().Set("Content-Type", "text/html")
+					_, _ = w.Write([]byte(`<html><head><script src="/entry.js"></script></head></html>`))
+				case "/entry.js":
+					w.Header().Set("Content-Type", "application/javascript")
+					_, _ = w.Write([]byte(tt.bundle))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			site, page := testRegistry(t, server.URL, registry.Unauthenticated, "", false)
+			root := t.TempDir()
+			if err := RunPage(context.Background(), site, page, root); err != nil {
+				t.Fatal(err)
+			}
+			if requests.Load() != 2 {
+				t.Fatalf("HTTP requests = %d; inline maps must not be fetched", requests.Load())
+			}
+			_, metadata := readSnapshotMetadata(t, root)
+			if metadata.SourceTreeStatus != "complete" || len(metadata.Bundles) != 1 || len(metadata.Bundles[0].SourceMaps) != 1 {
+				t.Fatalf("inline source-map capture = %#v", metadata.Bundles)
+			}
+			archived := metadata.Bundles[0].SourceMaps[0]
+			if !strings.HasPrefix(archived.URL, "inline:sha256:") || archived.FetchStatus != "archived" ||
+				archived.ParseStatus != "parsed" || archived.SourceCount != 1 || archived.ResponseStatus != 0 {
+				t.Fatalf("inline source-map metadata = %#v", archived)
+			}
+			content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(archived.ArchivePath)))
+			if err != nil || string(content) != sourceMap {
+				t.Fatalf("archived source map = %q, %v", content, err)
+			}
+			tree := filepath.Join(root, filepath.FromSlash(metadata.SourceTreePath))
+			source, err := os.ReadFile(filepath.Join(tree, "files", "src", "style.scss"))
+			if err != nil || string(source) != "inline source" {
+				t.Fatalf("recovered inline source = %q, %v", source, err)
+			}
+		})
+	}
+}
+
+func TestDecodeInlineSourceMapRejectsInvalidOrOversizedData(t *testing.T) {
+	for _, tt := range []struct {
+		data, wantError string
+		limit           int64
+	}{
+		{"data:application/json;base64,%%", "inline source-map data URL is invalid", 100},
+		{"data:application/json;base64,!!", "inline source-map data URL is invalid", 100},
+		{"data:application/json;base64,e30=", "inline source map exceeded the configured size limit", 1},
+	} {
+		result := decodeInlineSourceMap(tt.data, tt.limit)
+		if result.Status != "failed" || result.Error != tt.wantError {
+			t.Errorf("decodeInlineSourceMap(%q) = %#v; want failure %q", tt.data, result, tt.wantError)
+		}
+	}
+}
+
+func TestRunPageRejectsInvalidInlineSourceMap(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/entry.js"></script></head></html>`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte("//# sourceMappingURL=data:application/json;base64,!!"))
+	}))
+	defer server.Close()
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "", false)
+	root := t.TempDir()
+	if err := RunPage(context.Background(), site, page, root); err == nil {
+		t.Fatal("invalid inline source map should make the run incomplete")
+	}
+	_, metadata := readSnapshotMetadata(t, root)
+	if len(metadata.Bundles) != 1 || len(metadata.Bundles[0].SourceMaps) != 1 ||
+		metadata.Bundles[0].SourceMaps[0].Error != "inline source-map data URL is invalid" {
+		t.Fatalf("invalid inline source-map metadata = %#v", metadata.Bundles)
+	}
+	if state, err := archive.ReadPageState(root, page.Key, page.AccessProfile); err != nil || state != nil {
+		t.Fatalf("invalid inline source map advanced state: %#v, %v", state, err)
+	}
+}
+
 func TestRunPageDoesNotFetchBundleModuleMetadata(t *testing.T) {
 	var unwanted atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -1780,7 +2059,10 @@ func TestRunPageDoesNotFetchBundleModuleMetadata(t *testing.T) {
 			_, _ = w.Write([]byte(`<html><head><script src="/entry.js"></script></head></html>`))
 		case "/entry.js":
 			w.Header().Set("Content-Type", "application/javascript")
-			_, _ = w.Write([]byte(`var modules={"./internal.js":1}; var debug={fileName:"/src/component.js"}; import("./chunk.js");`))
+			_, _ = w.Write([]byte(`var modules={"./internal.js":1}; var debug={fileName:"/src/component.js"};
+				var names=["/init.js","/main.min.js"]; filename.indexOf("/captcha.js");
+				var endpoint=host+"/index.js"; var internal=r("../../node_modules/tslib/tslib.es6.mjs");
+				loadScript("roblox", origin+"/js/roblox.js", callback); import("./chunk.js");`))
 		case "/chunk.js":
 			w.Header().Set("Content-Type", "application/javascript")
 			_, _ = w.Write([]byte(`window.loaded=true;`))
@@ -1849,7 +2131,7 @@ func TestRunPageUsesApprovedSourceMapHostMapping(t *testing.T) {
 				SourceMapHostMappings: []registry.SourceMapHostMapping{
 					{From: "sourcemaps.rbxcdn.com", To: "js.rbxcdn.com"},
 				},
-				Pages: []registry.Page{page},
+				Pages: testPageDefinitions([]registry.Page{page}),
 			}, registry.PageNameMap{})
 			if err != nil {
 				t.Fatal(err)

@@ -14,6 +14,7 @@ import (
 type pageRunStats struct {
 	started, published, incomplete, gitCommit, gitSkipped, syncAttempted, syncFailed, syncStatusFailed   bool
 	finalizationFailed, failureRecordFailed                                                              bool
+	sourceTreePrepared, sourceTreeReused                                                                 bool
 	err                                                                                                  error
 	httpStatus                                                                                           int
 	pageBytes, assetBytes, bundleBytes, mapBytes, sourceBytes, miscBytes                                 int64
@@ -22,6 +23,8 @@ type pageRunStats struct {
 	identity                                                                                             string
 	discoveryTruncated, bundleTruncated, miscTruncated                                                   bool
 	changes                                                                                              *archive.PageChangeSignals
+	pageReadTime, captureTime, publicationWaitTime, prepareTime, gitCheckTime, sourceCompareTime         time.Duration
+	publishTime, commitStateTime, syncTime, cleanupTime                                                  time.Duration
 }
 
 func (stats *pageRunStats) capture(metadata archive.PageMetadata, sources []archive.RecoveredSource, budget *assetCaptureBudget) {
@@ -79,6 +82,17 @@ func runStart(options RunOptions) time.Time {
 	return time.Now()
 }
 
+func measureDuration(total *time.Duration) func() {
+	started := time.Now()
+	recorded := false
+	return func() {
+		if !recorded {
+			*total += time.Since(started)
+			recorded = true
+		}
+	}
+}
+
 func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStats, shared *sharedAssetFetches, options RunOptions, maxConcurrency int, runErr error) {
 	var startedCount, succeeded, failed, canceled, auth, unauth int
 	var responses, http2xx, http3xx, http4xx, http5xx, httpOther int
@@ -88,6 +102,9 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 	var pageBytes, assetBytes, bundleBytes, mapBytes, sourceBytes, miscBytes int64
 	var requests, references, bundles, bundleAvailable, bundleNotModified, bundleExcluded, bundleFailed int
 	var maps, mapsParsed, sources, miscAssets, miscAvailable, miscExcluded, miscFailed int
+	var sourceTreesPrepared, sourceTreesReused int
+	var pageReadTime, captureTime, publicationWaitTime, prepareTime, gitCheckTime, sourceCompareTime time.Duration
+	var publishTime, commitStateTime, syncTime, cleanupTime time.Duration
 	for index, page := range pages {
 		switch page.AccessProfile {
 		case registry.Authenticated:
@@ -98,6 +115,12 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		stat := stats[index]
 		if !stat.started {
 			continue
+		}
+		if stat.sourceTreePrepared {
+			sourceTreesPrepared++
+			if stat.sourceTreeReused {
+				sourceTreesReused++
+			}
 		}
 		startedCount++
 		switch {
@@ -201,6 +224,16 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		miscAvailable += stat.miscAvailable
 		miscExcluded += stat.miscExcluded
 		miscFailed += stat.miscFailed
+		pageReadTime += stat.pageReadTime
+		captureTime += stat.captureTime
+		publicationWaitTime += stat.publicationWaitTime
+		prepareTime += stat.prepareTime
+		gitCheckTime += stat.gitCheckTime
+		sourceCompareTime += stat.sourceCompareTime
+		publishTime += stat.publishTime
+		commitStateTime += stat.commitStateTime
+		syncTime += stat.syncTime
+		cleanupTime += stat.cleanupTime
 	}
 	result := "success"
 	if runErr != nil {
@@ -248,9 +281,13 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		"  Source maps:  %d observed | %d parsed | %d unparsed | %d source observations\n"+
 		"  Misc assets:  %d observed | %d available | %d excluded | %d failed\n"+
 		"  Truncated:    %d discovery | %d bundle capture | %d misc capture (pages)\n"+
-		"  Asset I/O:    %d fetches | %s read | %d cache hits | %d in-flight joins\n"+
+		"  Asset I/O:    %d fetches | %s read | %d batch cache hits | %d batch in-flight joins\n"+
 		"  Page budgets: %d requests | %s accounted\n"+
 		"  Content:      HTML read %s | bundles %s | maps %s | sources %s | misc %s\n"+
+		"  Source trees: %d built | %d reused (complete captures prepared)\n"+
+		"  Timing:       %s page read | %s capture | %s publication wait | %s prepare\n"+
+		"                %s Git checks | %s source comparison | %s publish | %s commit/state | %s sync | %s cleanup\n"+
+		"                (sum of page durations; overlapping work may exceed elapsed time)\n"+
 		"\n"+
 		"  Git:          %d commits | %d unchanged skipped | %d sync attempts | %d sync failures | %d sync status write failures\n"+
 		"  Errors:       %d finalization failures | %d failure record write failures",
@@ -263,6 +300,10 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		discoveryTruncated, bundleTruncated, miscTruncated, fetches, formatBytes(readBytes), hits, joined,
 		requests, formatBytes(assetBytes), formatBytes(pageBytes), formatBytes(bundleBytes),
 		formatBytes(mapBytes), formatBytes(sourceBytes), formatBytes(miscBytes),
+		sourceTreesPrepared-sourceTreesReused, sourceTreesReused,
+		pageReadTime.Round(time.Millisecond), captureTime.Round(time.Millisecond), publicationWaitTime.Round(time.Millisecond), prepareTime.Round(time.Millisecond),
+		gitCheckTime.Round(time.Millisecond), sourceCompareTime.Round(time.Millisecond), publishTime.Round(time.Millisecond), commitStateTime.Round(time.Millisecond),
+		syncTime.Round(time.Millisecond), cleanupTime.Round(time.Millisecond),
 		commits, skipped, syncAttempts, syncFailures, syncStatusFailures, finalizationFailures, failureRecordFailures)
 }
 
