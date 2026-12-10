@@ -259,7 +259,15 @@ func CommitBatch(ctx context.Context, root, message string, commits []BatchPageC
 	if err != nil {
 		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, err)
 	}
-	if _, err := runGit(ctx, rootPath, append([]string{"--literal-pathspecs", "add", "-A", "--"}, relativePaths...)...); err != nil {
+	indexInfo, parallel, err := parallelBatchIndexInfo(ctx, rootPath, relativePaths, hasPreviousHead)
+	if err != nil {
+		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, fmt.Errorf("prepare parallel archive staging: %w", err))
+	}
+	if parallel {
+		if _, err := runGitWithInput(ctx, rootPath, nil, indexInfo, "update-index", "-z", "--index-info"); err != nil {
+			return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, fmt.Errorf("merge parallel archive staging: %w", err))
+		}
+	} else if _, err := runGit(ctx, rootPath, append([]string{"--literal-pathspecs", "add", "-A", "--"}, relativePaths...)...); err != nil {
 		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, fmt.Errorf("stage completed archive batch: %w", err))
 	}
 	if _, err := runGit(ctx, rootPath, "commit", "--quiet", "-m", message); err != nil {
@@ -434,8 +442,15 @@ func runGit(ctx context.Context, root string, args ...string) ([]byte, error) {
 }
 
 func runGitWithEnv(ctx context.Context, root string, extraEnv []string, args ...string) ([]byte, error) {
+	return runGitWithInput(ctx, root, extraEnv, nil, args...)
+}
+
+func runGitWithInput(ctx context.Context, root string, extraEnv []string, input []byte, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, "git", args...)
 	command.Dir = root
+	if input != nil {
+		command.Stdin = bytes.NewReader(input)
+	}
 	if len(extraEnv) > 0 {
 		overrides := make(map[string]string, len(extraEnv))
 		for _, entry := range extraEnv {

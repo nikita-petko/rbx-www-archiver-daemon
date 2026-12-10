@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,6 +87,105 @@ func TestCommitBatchInitializesRepositoryAndCommitsAllStates(t *testing.T) {
 		if err != nil || persisted == nil {
 			t.Fatalf("committed state %s = %#v, %v", state.RegistryKey, persisted, err)
 		}
+	}
+}
+
+func TestCommitBatchParallelStagesAddsUpdatesAndDeletions(t *testing.T) {
+	setTestGitIdentity(t)
+	root := t.TempDir()
+	assets := filepath.Join(root, "assets", "current")
+	if err := os.MkdirAll(assets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for index := range 200 {
+		path := filepath.Join(assets, fmt.Sprintf("asset-%03d.js", index))
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("asset-%03d", index)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous := testPageState("run-1")
+	previous.RegistryKey = "home"
+	if err := WritePageState(root, previous); err != nil {
+		t.Fatal(err)
+	}
+	if err := CommitBatch(context.Background(), root, "initial batch", []BatchPageCommit{{
+		Paths: []string{"assets/current"}, State: previous,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(assets, "asset-000.js"), []byte("updated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(assets, "asset-001.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assets, "asset-200.js"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statePath := PageStatePath(root, previous.RegistryKey, previous.AccessProfile)
+	previousData, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := testPageState("run-2")
+	next.RegistryKey = previous.RegistryKey
+	if err := WritePageState(root, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := CommitBatch(context.Background(), root, "updated batch", []BatchPageCommit{{
+		Paths: []string{"assets/current"}, State: next,
+		PreviousState: previousData, StateExisted: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if status := strings.TrimSpace(string(runGitTest(t, root, "status", "--porcelain"))); status != "" {
+		t.Fatalf("Git status after parallel batch commit = %q", status)
+	}
+	if output := string(runGitTest(t, root, "show", "HEAD:assets/current/asset-000.js")); output != "updated" {
+		t.Fatalf("updated asset content = %q", output)
+	}
+	if err := exec.Command("git", "-C", root, "cat-file", "-e", "HEAD:assets/current/asset-001.js").Run(); err == nil {
+		t.Fatal("deleted asset still exists in the latest commit")
+	}
+	if output := string(runGitTest(t, root, "show", "HEAD:assets/current/asset-200.js")); output != "new" {
+		t.Fatalf("new asset content = %q", output)
+	}
+	if count := strings.TrimSpace(string(runGitTest(t, root, "rev-list", "--count", "HEAD"))); count != "2" {
+		t.Fatalf("commit count = %q; want 2", count)
+	}
+
+	hookPath := filepath.Join(root, ".git", "hooks", "pre-commit")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	previousData, err = os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assets, "asset-002.js"), []byte("failed commit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failedState := testPageState("run-3")
+	failedState.RegistryKey = previous.RegistryKey
+	if err := WritePageState(root, failedState); err != nil {
+		t.Fatal(err)
+	}
+	err = CommitBatch(context.Background(), root, "failing batch", []BatchPageCommit{{
+		Paths: []string{"assets/current"}, State: failedState,
+		PreviousState: previousData, StateExisted: true,
+	}})
+	if err == nil {
+		t.Fatal("parallel batch commit with a failing hook unexpectedly succeeded")
+	}
+	runGitTest(t, root, "diff", "--cached", "--quiet", "--exit-code")
+	status := string(runGitTest(t, root, "status", "--porcelain"))
+	if strings.Contains(status, "state/pages/") || !strings.Contains(status, "assets/current/asset-002.js") {
+		t.Fatalf("worktree after failed parallel commit = %q; want only the uncommitted asset change", status)
+	}
+	persisted, err := ReadPageState(root, previous.RegistryKey, previous.AccessProfile)
+	if err != nil || persisted == nil || persisted.LastSuccessfulCrawlID != next.LastSuccessfulCrawlID {
+		t.Fatalf("state after failed parallel commit = %#v, %v; want prior run-2 state", persisted, err)
 	}
 }
 
