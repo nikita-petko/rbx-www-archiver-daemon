@@ -49,10 +49,12 @@ type batchPublication struct {
 }
 
 type batchCommitEntry struct {
-	page  registry.Page
-	paths []string
-	state archive.PageState
-	crawl string
+	page          registry.Page
+	paths         []string
+	state         archive.PageState
+	crawl         string
+	previousState []byte
+	stateExisted  bool
 }
 
 type CrawlLimits struct {
@@ -205,16 +207,19 @@ func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptio
 	}
 	commits := make([]archive.BatchPageCommit, 0, len(entries))
 	for _, entry := range entries {
-		commits = append(commits, archive.BatchPageCommit{Paths: entry.paths, State: entry.state})
+		commits = append(commits, archive.BatchPageCommit{
+			Paths: entry.paths, State: entry.state,
+			PreviousState: entry.previousState, StateExisted: entry.stateExisted,
+		})
 	}
 	started := time.Now()
 	err := archive.CommitBatch(ctx, archiveRoot, fmt.Sprintf("Archive crawl batch (%d pages)", len(entries)), commits)
 	elapsed := time.Since(started)
 	if err == nil {
-		for _, entry := range entries {
+		for entryIndex, entry := range entries {
 			for index, page := range pages {
 				if page.Key == entry.page.Key && page.AccessProfile == entry.page.AccessProfile {
-					stats[index].gitCommit = true
+					stats[index].gitCommit = entryIndex == 0
 					stats[index].commitStateTime += elapsed
 					break
 				}
@@ -629,8 +634,16 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	if options.GitIntegrationEnabled {
 		if options.Batch != nil {
 			stopCommit := measureDuration(&stats.commitStateTime)
+			statePath := archive.PageStatePath(archiveRoot, nextState.RegistryKey, nextState.AccessProfile)
+			previousStateData, previousStateErr := os.ReadFile(statePath)
+			stateExisted := previousStateErr == nil
+			if previousStateErr != nil && !os.IsNotExist(previousStateErr) {
+				stopCommit()
+				return fmt.Errorf("read previous page state before batch commit: %w", previousStateErr)
+			}
 			options.Batch.entries = append(options.Batch.entries, batchCommitEntry{
 				page: page, paths: prepared.Paths(), state: nextState, crawl: metadata.CrawlID,
+				previousState: previousStateData, stateExisted: stateExisted,
 			})
 			if err := archive.WritePageState(archiveRoot, nextState); err != nil {
 				stopCommit()

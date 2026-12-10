@@ -15,8 +15,10 @@ import (
 var gitRootLocks sync.Map
 
 type BatchPageCommit struct {
-	Paths []string
-	State PageState
+	Paths         []string
+	State         PageState
+	PreviousState []byte
+	StateExisted  bool
 }
 
 type previousBatchState struct {
@@ -212,24 +214,12 @@ func CommitBatch(ctx context.Context, root, message string, commits []BatchPageC
 			return fmt.Errorf("duplicate page state in archive batch: %s", statePath)
 		}
 		seenStates[statePath] = struct{}{}
-		data, err := os.ReadFile(statePath)
-		previous := previousBatchState{path: statePath, existed: err == nil}
-		if err == nil {
-			previous.data = data
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("read previous page state before batch commit: %w", err)
+		previous := previousBatchState{
+			path: statePath, data: append([]byte(nil), commit.PreviousState...), existed: commit.StateExisted,
 		}
 		previousStates = append(previousStates, previous)
 		allPaths = append(allPaths, commit.Paths...)
 		allPaths = append(allPaths, statePath)
-	}
-	for i, commit := range commits {
-		if err := WritePageState(rootPath, commit.State); err != nil {
-			for j := i - 1; j >= 0; j-- {
-				_ = restoreStateFile(previousStates[j].path, previousStates[j].data, previousStates[j].existed)
-			}
-			return fmt.Errorf("write page state before batch commit: %w", err)
-		}
 	}
 	relativePaths, err := relativeGitPaths(rootPath, allPaths)
 	if err != nil {

@@ -57,9 +57,21 @@ func TestCommitBatchInitializesRepositoryAndCommitsAllStates(t *testing.T) {
 	first.RegistryKey = "home"
 	second := testPageState("run-1")
 	second.RegistryKey = "login"
+	if err := WritePageState(root, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePageState(root, second); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePageState(root, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePageState(root, second); err != nil {
+		t.Fatal(err)
+	}
 	if err := CommitBatch(context.Background(), root, "Archive crawl batch (2 pages)", []BatchPageCommit{
-		{Paths: []string{filepath.Dir(firstArtifact)}, State: first},
-		{Paths: []string{filepath.Dir(secondArtifact)}, State: second},
+		{Paths: []string{filepath.Dir(firstArtifact)}, State: first, StateExisted: false},
+		{Paths: []string{filepath.Dir(secondArtifact)}, State: second, StateExisted: false},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +92,7 @@ func TestCommitBatchInitializesRepositoryAndCommitsAllStates(t *testing.T) {
 func TestCommitBatchRollsBackStatesAndIndexOnCommitFailure(t *testing.T) {
 	setTestGitIdentity(t)
 	root := t.TempDir()
+	runGitTest(t, root, "init", "--quiet")
 	firstArtifact := filepath.Join(root, "pages", "home", "unauthenticated", "run-1", "page.html")
 	secondArtifact := filepath.Join(root, "pages", "login", "unauthenticated", "run-1", "page.html")
 	for _, artifact := range []string{firstArtifact, secondArtifact} {

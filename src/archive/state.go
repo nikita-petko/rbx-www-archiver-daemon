@@ -212,6 +212,10 @@ func pageStatePath(root, registryKey, accessProfile string) string {
 	return filepath.Join(root, "state", "pages", safeSegment(registryKey), safeSegment(accessProfile)+".json")
 }
 
+func PageStatePath(root, registryKey, accessProfile string) string {
+	return pageStatePath(root, registryKey, accessProfile)
+}
+
 func relevantAssetSetDigest(metadata PageMetadata) (string, bool) {
 	if metadata.BundleCaptureStatus != "complete" {
 		return "", false
