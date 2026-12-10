@@ -81,7 +81,7 @@ fmt:
 test:
 	$(info Running Tests...)
 
-	@cd ./src && go vet ./... && go test -race -count=1 ./...
+	@cd ./src && go vet ./... && go test -v -race -count=1 ./...
 
 vendor:
 	$(info Go Vendor being applied to $(CURDIR)/src/vendor.)

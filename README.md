@@ -156,6 +156,11 @@ currently publishing,
 HTTP fetches and batch cache reuse when terminal width permits. It is disabled
 for redirected output and unsupported terminals, leaving ordinary logs intact.
 On narrower terminals, `B` and `M` denote bundle and source-map references.
+`--change-detection-bundle-links-only` / `CHANGE_DETECTION_BUNDLE_LINKS_ONLY`
+opts into change detection based only on the filtered, allowed script and
+stylesheet bundle URLs. Link order does not matter; page text, identity, and
+bundle bytes at unchanged URLs are ignored, so this mode can miss meaningful
+server-rendered or asset-content updates. It is disabled by default.
 At the end of each batch, default-level logs summarize elapsed time (including
 profile selection and authentication), page outcomes and identities, HTTP
 responses, snapshots and changes, asset and source-map outcomes, truncation,

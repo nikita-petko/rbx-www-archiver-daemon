@@ -282,6 +282,76 @@ func TestPageChangeComparisonIgnoresScriptAndStylesheetOrder(t *testing.T) {
 	}
 }
 
+func TestBundleLinksOnlyChangeDetectionIgnoresOtherPageChanges(t *testing.T) {
+	first := PageMetadata{
+		CrawlID:                  "run-1",
+		RegistryKey:              "home",
+		AccessProfile:            "unauthenticated",
+		IdentityClassification:   IdentityControl,
+		ObservedInternalPageName: "Home",
+		ChangeDetectionMode:      ChangeDetectionModeBundleLinksOnly,
+		BundleReferences: []BundleReference{
+			{URL: "https://assets.test/a.js", AssetType: "javascript", PolicyStatus: "allowed"},
+			{URL: "https://assets.test/a.css", AssetType: "css", PolicyStatus: "allowed"},
+			{URL: "https://outside.test/ignored.js", AssetType: "javascript", PolicyStatus: "excluded"},
+			{URL: "https://assets.test/image.png", AssetType: "image", PolicyStatus: "allowed"},
+		},
+	}
+	_, previous := ComparePage(nil, first, []byte("<html>first page content</html>"))
+	if previous.BundleLinksSHA256 == "" || previous.ChangeDetectionMode != ChangeDetectionModeBundleLinksOnly {
+		t.Fatalf("bundle-link baseline = %#v", previous)
+	}
+
+	second := first
+	second.CrawlID = "run-2"
+	second.IdentityClassification = IdentityVariant
+	second.ObservedInternalPageName = "HomeRedesign"
+	second.BundleReferences = []BundleReference{
+		{URL: "https://assets.test/a.css", AssetType: "css", PolicyStatus: "allowed"},
+		{URL: "https://outside.test/different.js", AssetType: "javascript", PolicyStatus: "excluded"},
+		{URL: "https://assets.test/a.js", AssetType: "javascript", PolicyStatus: "allowed"},
+		{URL: "https://assets.test/other-image.png", AssetType: "image", PolicyStatus: "allowed"},
+	}
+	signals, _ := ComparePage(&previous, second, []byte("<html>changed page content</html>"))
+	if !isFalse(signals.BundleLinksChanged) || !isFalse(signals.Changed) ||
+		!isTrue(signals.IdentityChanged) || signals.PageContentChanged != nil {
+		t.Fatalf("non-link change signals = %#v", signals)
+	}
+
+	second.CrawlID = "run-3"
+	second.BundleReferences[0].URL = "https://assets.test/updated.css"
+	signals, _ = ComparePage(&previous, second, []byte("<html>changed page content</html>"))
+	if !isTrue(signals.BundleLinksChanged) || !isTrue(signals.Changed) {
+		t.Fatalf("bundle-link change signals = %#v", signals)
+	}
+}
+
+func TestBundleLinksOnlyChangeDetectionDoesNotSkipIncompleteOrChangedPolicy(t *testing.T) {
+	metadata := PageMetadata{
+		CrawlID: "run-1", RegistryKey: "home", AccessProfile: "unauthenticated",
+		ChangeDetectionMode: ChangeDetectionModeBundleLinksOnly,
+		BundleReferences: []BundleReference{{
+			URL: "https://assets.test/app.js", AssetType: "javascript", PolicyStatus: "allowed",
+		}},
+	}
+	_, previous := ComparePage(nil, metadata, []byte("<html>first</html>"))
+
+	next := metadata
+	next.CrawlID = "run-2"
+	next.BundleDiscoveryTruncated = true
+	signals, _ := ComparePage(&previous, next, []byte("<html>same links</html>"))
+	if signals.BundleLinksChanged != nil || signals.Changed != nil {
+		t.Fatalf("truncated discovery produced comparable signals: %#v", signals)
+	}
+
+	next.BundleDiscoveryTruncated = false
+	next.ChangeDetectionMode = ChangeDetectionModePageContent
+	signals, _ = ComparePage(&previous, next, []byte("<html>same page</html>"))
+	if signals.Changed != nil {
+		t.Fatalf("mode transition should be incomparable: %#v", signals)
+	}
+}
+
 func TestPageChangeComparisonMarksNormalizationPolicyTransitionUnknown(t *testing.T) {
 	firstHTML := []byte(`<html><body data-machine-id="machine-a"><span>1,234 visits</span></body></html>`)
 	secondHTML := []byte(`<html><body data-machine-id="machine-b"><span>1,234 visits</span></body></html>`)

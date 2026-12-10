@@ -66,16 +66,17 @@ func main() {
 			glog.Warning(warning)
 		}
 		return crawler.RunPagesWithOptions(ctx, pageRegistry, pages, *flags.ArchiveRoot, crawler.RunOptions{
-			StartedAt:                started,
-			Progress:                 true,
-			BatchMode:                *flags.BatchMode,
-			DownloadRobloxSources:    *flags.DownloadRobloxSources,
-			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
-			GitCommitFilter:          *flags.GitCommitFilter,
-			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
-			LayoutMode:               mode,
-			OmitRegistryKeyFromPaths: *flags.OmitRegistryKeyFromPaths,
-			SourceLayout:             sourceMode,
+			StartedAt:                      started,
+			Progress:                       true,
+			BatchMode:                      *flags.BatchMode,
+			DownloadRobloxSources:          *flags.DownloadRobloxSources,
+			ChangeDetectionBundleLinksOnly: *flags.ChangeDetectionBundleLinksOnly,
+			GitIntegrationEnabled:          *flags.GitIntegrationEnabled,
+			GitCommitFilter:                *flags.GitCommitFilter,
+			GitHubIntegrationEnabled:       *flags.GitHubIntegrationEnabled,
+			LayoutMode:                     mode,
+			OmitRegistryKeyFromPaths:       *flags.OmitRegistryKeyFromPaths,
+			SourceLayout:                   sourceMode,
 			Limits: crawler.CrawlLimits{
 				MaxAssetsPerRun:            *flags.MaxAssetsPerRun,
 				MaxBundleReferencesPerPage: *flags.MaxBundleReferencesPerPage,

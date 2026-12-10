@@ -39,6 +39,9 @@ var (
 	// DownloadRobloxSources downloads source files listed in Roblox bundles.
 	DownloadRobloxSources = flag.Bool("download-roblox-sources", false, "Download source files listed in Roblox bundles from www.roblox.com. This increases requests and may trigger rate limits. (environment variable: DOWNLOAD_ROBLOX_SOURCES)")
 
+	// ChangeDetectionBundleLinksOnly compares only allowed script and stylesheet bundle URLs.
+	ChangeDetectionBundleLinksOnly = flag.Bool("change-detection-bundle-links-only", false, "Detect page changes only from filtered script and stylesheet bundle links. (environment variable: CHANGE_DETECTION_BUNDLE_LINKS_ONLY)")
+
 	// MaxAssetsPerRun bounds unique asset requests and recursive discovery.
 	MaxAssetsPerRun = flag.Int("max-assets-per-run", 100, "Maximum asset requests and discovered assets per page run. (environment variable: MAX_ASSETS_PER_RUN)")
 
@@ -124,6 +127,7 @@ const FlagsUsageString string = `
 	[--max-asset-concurrency[=4]]
 	[--batch-mode[=false]]
 	[--download-roblox-sources[=false]]
+	[--change-detection-bundle-links-only[=false]]
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]
 	[--max-committed-memory-bytes[=0]]

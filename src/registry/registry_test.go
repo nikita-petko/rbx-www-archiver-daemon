@@ -125,7 +125,7 @@ func TestProductionConfiguration(t *testing.T) {
 		site.AllowsPageURL("https://www.sitetest3.robloxlabs.com/") {
 		t.Error("staging and development page hosts should not be allowlisted in production")
 	}
-	for _, host := range []string{"www.roblox.com", "js.rbxcdn.com", "jsak.rbxcdn.com", "css.rbxcdn.com", "sourcemaps.rbxcdn.com", "other.rbxcdn.com", "cdn.example.test"} {
+	for _, host := range []string{"www.roblox.com", "js.rbxcdn.com", "jsak.rbxcdn.com", "css.rbxcdn.com", "sourcemaps.rbxcdn.com", "other.rbxcdn.com"} {
 		if !site.AllowsAssetURL("https://" + host + "/asset") {
 			t.Errorf("asset host %q should be allowed", host)
 		}

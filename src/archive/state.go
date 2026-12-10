@@ -3,6 +3,7 @@ package archive
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -14,7 +15,7 @@ import (
 	"time"
 )
 
-const pageStateSchemaVersion = 4
+const pageStateSchemaVersion = 5
 
 type PageChangeSignals struct {
 	BaselineAvailable  bool   `json:"baseline_available"`
@@ -22,6 +23,7 @@ type PageChangeSignals struct {
 	PageContentChanged *bool  `json:"page_content_changed,omitempty"`
 	IdentityChanged    *bool  `json:"identity_changed,omitempty"`
 	AssetSetChanged    *bool  `json:"asset_set_changed,omitempty"`
+	BundleLinksChanged *bool  `json:"bundle_links_changed,omitempty"`
 	Changed            *bool  `json:"changed,omitempty"`
 }
 
@@ -33,6 +35,8 @@ type PageState struct {
 	LastSuccessfulAt           time.Time              `json:"last_successful_at"`
 	CanonicalPageSHA256        string                 `json:"canonical_page_sha256"`
 	NormalizationPolicyVersion string                 `json:"normalization_policy_version,omitempty"`
+	ChangeDetectionMode        string                 `json:"change_detection_mode,omitempty"`
+	BundleLinksSHA256          string                 `json:"bundle_links_sha256,omitempty"`
 	IdentityClassification     string                 `json:"identity_classification"`
 	ObservedInternalPageName   string                 `json:"observed_internal_page_name,omitempty"`
 	AssetSetSHA256             string                 `json:"asset_set_sha256,omitempty"`
@@ -87,12 +91,19 @@ func ReadPageState(root, registryKey, accessProfile string) (*PageState, error) 
 		state.BundleValidators = nil
 	} else if state.SchemaVersion == 2 {
 		state.BundleValidators = nil
-	} else if state.SchemaVersion != 3 && state.SchemaVersion != pageStateSchemaVersion {
+	} else if state.SchemaVersion != 3 && state.SchemaVersion != 4 && state.SchemaVersion != pageStateSchemaVersion {
 		return nil, fmt.Errorf("page state at %q is invalid or incompatible", path)
 	}
 	if state.SchemaVersion != pageStateSchemaVersion {
-		state.NormalizationPolicyVersion = "raw-v1"
+		if state.SchemaVersion != 4 {
+			state.NormalizationPolicyVersion = "raw-v1"
+		}
 		state.SchemaVersion = pageStateSchemaVersion
+	}
+	switch state.ChangeDetectionMode {
+	case "", ChangeDetectionModePageContent, ChangeDetectionModeBundleLinksOnly:
+	default:
+		return nil, fmt.Errorf("page state at %q has an invalid change-detection mode", path)
 	}
 	for _, validator := range state.BundleValidators {
 		if validator.URL == "" || validator.SHA256 == "" || validator.ArchivePath == "" ||
@@ -105,6 +116,11 @@ func ReadPageState(root, registryKey, accessProfile string) (*PageState, error) 
 
 func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (PageChangeSignals, PageState) {
 	pageDigestHex := canonicalPageDigest(rawHTML)
+	changeDetectionMode := metadata.ChangeDetectionMode
+	if changeDetectionMode == "" {
+		changeDetectionMode = ChangeDetectionModePageContent
+	}
+	bundleLinksDigest, bundleLinksComparable := filteredBundleLinksDigest(metadata.BundleReferences, metadata.BundleDiscoveryTruncated)
 	current := PageState{
 		SchemaVersion:              pageStateSchemaVersion,
 		RegistryKey:                metadata.RegistryKey,
@@ -113,6 +129,8 @@ func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (Pa
 		LastSuccessfulAt:           metadata.CrawledAt,
 		CanonicalPageSHA256:        pageDigestHex,
 		NormalizationPolicyVersion: pageNormalizationPolicyVersion,
+		ChangeDetectionMode:        changeDetectionMode,
+		BundleLinksSHA256:          bundleLinksDigest,
 		IdentityClassification:     metadata.IdentityClassification,
 		ObservedInternalPageName:   metadata.ObservedInternalPageName,
 	}
@@ -122,32 +140,45 @@ func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (Pa
 		signals.BaselineAvailable = true
 		signals.PreviousCrawlID = previous.LastSuccessfulCrawlID
 
-		contentComparable := previous.NormalizationPolicyVersion == pageNormalizationPolicyVersion
+		previousMode := previous.ChangeDetectionMode
+		if previousMode == "" {
+			previousMode = ChangeDetectionModePageContent
+		}
+		modeComparable := previousMode == changeDetectionMode
+		contentComparable := modeComparable && previous.NormalizationPolicyVersion == pageNormalizationPolicyVersion
 		contentChanged := contentComparable && previous.CanonicalPageSHA256 != pageDigestHex
 		identityChanged := previous.IdentityClassification != metadata.IdentityClassification ||
 			previous.ObservedInternalPageName != metadata.ObservedInternalPageName
-		if contentComparable {
-			signals.PageContentChanged = boolPointer(contentChanged)
-		}
 		signals.IdentityChanged = boolPointer(identityChanged)
-		knownChanged := contentChanged || identityChanged
-		assetComparisonExpected := previous.AssetSetSHA256 != "" || metadata.BundleCaptureStatus != "" ||
-			(metadata.IdentityClassification == IdentityMisc && metadata.MiscAssetCaptureEnabled)
-		assetComparisonAvailable := !assetComparisonExpected
-
-		if previous.AssetSetSHA256 != "" {
-			currentAssetDigest, comparable := relevantAssetSetDigest(metadata)
-			if comparable {
-				assetSetChanged := previous.AssetSetSHA256 != currentAssetDigest
-				signals.AssetSetChanged = boolPointer(assetSetChanged)
-				knownChanged = knownChanged || assetSetChanged
-				assetComparisonAvailable = true
+		if changeDetectionMode == ChangeDetectionModeBundleLinksOnly {
+			if modeComparable && bundleLinksComparable && previous.BundleLinksSHA256 != "" {
+				linksChanged := previous.BundleLinksSHA256 != bundleLinksDigest
+				signals.BundleLinksChanged = boolPointer(linksChanged)
+				signals.Changed = boolPointer(linksChanged)
 			}
-		}
-		if knownChanged {
-			signals.Changed = boolPointer(true)
-		} else if assetComparisonAvailable && contentComparable {
-			signals.Changed = boolPointer(false)
+		} else {
+			if contentComparable {
+				signals.PageContentChanged = boolPointer(contentChanged)
+			}
+			knownChanged := contentChanged || (modeComparable && identityChanged)
+			assetComparisonExpected := previous.AssetSetSHA256 != "" || metadata.BundleCaptureStatus != "" ||
+				(metadata.IdentityClassification == IdentityMisc && metadata.MiscAssetCaptureEnabled)
+			assetComparisonAvailable := !assetComparisonExpected
+
+			if modeComparable && previous.AssetSetSHA256 != "" {
+				currentAssetDigest, comparable := relevantAssetSetDigest(metadata)
+				if comparable {
+					assetSetChanged := previous.AssetSetSHA256 != currentAssetDigest
+					signals.AssetSetChanged = boolPointer(assetSetChanged)
+					knownChanged = knownChanged || assetSetChanged
+					assetComparisonAvailable = true
+				}
+			}
+			if knownChanged {
+				signals.Changed = boolPointer(true)
+			} else if assetComparisonAvailable && contentComparable {
+				signals.Changed = boolPointer(false)
+			}
 		}
 
 		current.AssetSetSHA256 = previous.AssetSetSHA256
@@ -172,6 +203,48 @@ func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (Pa
 		}
 	}
 	return signals, current
+}
+
+func filteredBundleLinksDigest(references []BundleReference, truncated bool) (string, bool) {
+	if truncated {
+		return "", false
+	}
+	type bundleLink struct {
+		URL       string `json:"url"`
+		AssetType string `json:"asset_type"`
+	}
+	links := make([]bundleLink, 0, len(references))
+	for _, reference := range references {
+		if reference.PolicyStatus != "allowed" || reference.URL == "" {
+			continue
+		}
+		switch reference.AssetType {
+		case "javascript", "css":
+			links = append(links, bundleLink{URL: reference.URL, AssetType: reference.AssetType})
+		}
+	}
+	sort.Slice(links, func(i, j int) bool {
+		if links[i].URL == links[j].URL {
+			return links[i].AssetType < links[j].AssetType
+		}
+		return links[i].URL < links[j].URL
+	})
+	hasher := sha256.New()
+	var length [8]byte
+	var previous bundleLink
+	for index, link := range links {
+		if index > 0 && link == previous {
+			continue
+		}
+		binary.BigEndian.PutUint64(length[:], uint64(len(link.URL)))
+		_, _ = hasher.Write(length[:])
+		_, _ = hasher.Write([]byte(link.URL))
+		binary.BigEndian.PutUint64(length[:], uint64(len(link.AssetType)))
+		_, _ = hasher.Write(length[:])
+		_, _ = hasher.Write([]byte(link.AssetType))
+		previous = link
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), true
 }
 
 func WritePageState(root string, state PageState) error {

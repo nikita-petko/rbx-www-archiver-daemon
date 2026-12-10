@@ -32,20 +32,21 @@ import (
 const maxPageResponseBytes = 10 << 20
 
 type RunOptions struct {
-	GitIntegrationEnabled    bool
-	GitCommitFilter          string
-	GitHubIntegrationEnabled bool
-	DownloadRobloxSources    bool
-	BatchMode                bool
-	GitHubConfig             archive.GitHubConfig
-	Limits                   CrawlLimits
-	LayoutMode               archive.LayoutMode
-	OmitRegistryKeyFromPaths bool
-	SourceLayout             archive.SourceLayoutMode
-	StartedAt                time.Time
-	Progress                 bool
-	Batch                    *batchPublication
-	batchSourcesOnly         bool
+	GitIntegrationEnabled          bool
+	GitCommitFilter                string
+	GitHubIntegrationEnabled       bool
+	DownloadRobloxSources          bool
+	ChangeDetectionBundleLinksOnly bool
+	BatchMode                      bool
+	GitHubConfig                   archive.GitHubConfig
+	Limits                         CrawlLimits
+	LayoutMode                     archive.LayoutMode
+	OmitRegistryKeyFromPaths       bool
+	SourceLayout                   archive.SourceLayoutMode
+	StartedAt                      time.Time
+	Progress                       bool
+	Batch                          *batchPublication
+	batchSourcesOnly               bool
 }
 
 type batchPublication struct {
@@ -1002,6 +1003,9 @@ func readPageDocument(ctx context.Context, site *registry.Registry, page registr
 }
 
 func preparePageChangeDetection(archiveRoot string, page registry.Page, options RunOptions, input *preparedPage) error {
+	if options.ChangeDetectionBundleLinksOnly {
+		input.metadata.ChangeDetectionMode = archive.ChangeDetectionModeBundleLinksOnly
+	}
 	previous, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
 	if err != nil {
 		return fmt.Errorf("load previous page state: %w", err)
@@ -1013,6 +1017,16 @@ func preparePageChangeDetection(archiveRoot string, page registry.Page, options 
 	}
 
 	signals, _ := archive.ComparePage(previous, input.metadata, input.rawHTML)
+	if options.ChangeDetectionBundleLinksOnly {
+		if signals.BundleLinksChanged == nil || *signals.BundleLinksChanged {
+			return nil
+		}
+		unchanged := false
+		signals.Changed = &unchanged
+		input.changeSignals = signals
+		input.unchanged = true
+		return nil
+	}
 	if signals.PageContentChanged == nil || *signals.PageContentChanged ||
 		signals.IdentityChanged == nil || *signals.IdentityChanged {
 		return nil

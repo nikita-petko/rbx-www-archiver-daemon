@@ -95,6 +95,8 @@ This separates machine-specific crawl noise from meaningful changes while keepin
 
 When the canonical digest and observed page identity match the previous successful crawl under the same archive layout settings, skip the page before asset capture. Do not fetch bundles, write a snapshot or metadata, or advance page state. This intentionally does not detect changed bytes behind unchanged asset references during that crawl. Otherwise, compare the refreshed relevant asset set as a separate signal so page-content, identity, and asset-only updates remain distinguishable.
 
+An optional bundle-links-only change-detection mode compares an order-independent set of filtered, allowed JavaScript and stylesheet bundle URLs. In this mode, ignore all other HTML and identity changes for the skip decision; if links are unchanged, skip before bundle capture. Do not compare this mode against page-content-mode state, or skip when bundle discovery was truncated. This intentionally misses server-rendered page changes and changed bytes behind unchanged URLs.
+
 ## 5. Bundle discovery and source maps
 
 For each page:
@@ -330,6 +332,8 @@ The policy should:
 This separates machine-specific crawl noise from meaningful changes while keeping the evidence needed to revisit or improve the policy. If the crawler cannot confidently normalize a changing value, prefer reporting a page change over suppressing one.
 
 When the canonical digest and observed page identity match the previous successful crawl under the same archive layout settings, skip the page before asset capture. Do not fetch bundles, write a snapshot or metadata, or advance page state. This intentionally does not detect changed bytes behind unchanged asset references during that crawl. Otherwise, compare the refreshed relevant asset set as a separate signal so page-content, identity, and asset-only updates remain distinguishable.
+
+An optional bundle-links-only change-detection mode compares an order-independent set of filtered, allowed JavaScript and stylesheet bundle URLs. In this mode, ignore all other HTML and identity changes for the skip decision; if links are unchanged, skip before bundle capture. Do not compare this mode against page-content-mode state, or skip when bundle discovery was truncated. This intentionally misses server-rendered page changes and changed bytes behind unchanged URLs.
 
 ## 5. Bundle discovery and source maps
 

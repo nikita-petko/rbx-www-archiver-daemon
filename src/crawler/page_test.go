@@ -3338,6 +3338,49 @@ func TestRunPageSkipsUnchangedPageBeforeAssetCapture(t *testing.T) {
 	}
 }
 
+func TestRunPageCanDetectChangesUsingOnlyFilteredBundleLinks(t *testing.T) {
+	var pageHTML atomic.Value
+	pageHTML.Store(`<html><head><script src="/app.js"></script><link rel="stylesheet" href="/app.css"></head><body>first</body></html>`)
+	var bundleRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(pageHTML.Load().(string)))
+			return
+		}
+		bundleRequests.Add(1)
+		_, _ = w.Write([]byte("asset"))
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	root := t.TempDir()
+	options := RunOptions{ChangeDetectionBundleLinksOnly: true}
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+		t.Fatal(err)
+	}
+	firstState, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil || firstState == nil {
+		t.Fatalf("first page state = %#v, %v", firstState, err)
+	}
+	if firstState.ChangeDetectionMode != archive.ChangeDetectionModeBundleLinksOnly {
+		t.Fatalf("persisted detection mode = %q", firstState.ChangeDetectionMode)
+	}
+
+	pageHTML.Store(`<html><head><link rel="stylesheet" href="/app.css"><script src="/app.js"></script></head><body>updated server content</body></html>`)
+	if err := RunPageWithOptions(context.Background(), site, page, root, options); err != nil {
+		t.Fatal(err)
+	}
+	secondState, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil || secondState == nil {
+		t.Fatalf("second page state = %#v, %v", secondState, err)
+	}
+	if secondState.LastSuccessfulCrawlID != firstState.LastSuccessfulCrawlID || bundleRequests.Load() != 2 {
+		t.Fatalf("unchanged bundle links updated state or fetched assets: crawl %q -> %q, bundle requests=%d",
+			firstState.LastSuccessfulCrawlID, secondState.LastSuccessfulCrawlID, bundleRequests.Load())
+	}
+}
+
 func isTrueChange(value *bool) bool {
 	return value != nil && *value
 }

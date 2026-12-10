@@ -269,7 +269,7 @@
     },
     {
       "url": "/communities/configure",
-      "expected_control_page_name": "ConfigureConfigure",
+      "expected_control_page_name": "ConfigureGroup",
       "profiles": [
         "authenticated"
       ]

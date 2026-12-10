@@ -16,8 +16,13 @@ import (
 	"time"
 )
 
-const pageMetadataSchemaVersion = 5
+const pageMetadataSchemaVersion = 6
 const pageNormalizationPolicyVersion = "machine-id-v3"
+
+const (
+	ChangeDetectionModePageContent     = "page-content"
+	ChangeDetectionModeBundleLinksOnly = "bundle-links-only"
+)
 
 var (
 	machineIDDoubleQuotedField = regexp.MustCompile(`(?i)((?:["']?(?:data[-_])?machine[-_]?id["']?)\s*[:=]\s*")([^"\\]*(?:\\.[^"\\]*)*)(")`)
@@ -69,6 +74,7 @@ type PageMetadata struct {
 	SourceTreePath             string            `json:"source_tree_path,omitempty"`
 	SourceTreeError            string            `json:"source_tree_error,omitempty"`
 	ChangeSignals              PageChangeSignals `json:"change_signals"`
+	ChangeDetectionMode        string            `json:"change_detection_mode,omitempty"`
 	RawHTMLSHA256              string            `json:"raw_html_sha256"`
 	CanonicalPageSHA256        string            `json:"canonical_page_sha256"`
 	NormalizationPolicyVersion string            `json:"normalization_policy_version"`

@@ -10,6 +10,7 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("MAX_ASSET_CONCURRENCY", MaxAssetConcurrency)
 	getEnvironmentVariableOrFlag("BATCH_MODE", BatchMode)
 	getEnvironmentVariableOrFlag("DOWNLOAD_ROBLOX_SOURCES", DownloadRobloxSources)
+	getEnvironmentVariableOrFlag("CHANGE_DETECTION_BUNDLE_LINKS_ONLY", ChangeDetectionBundleLinksOnly)
 	getEnvironmentVariableOrFlag("MAX_ASSETS_PER_RUN", MaxAssetsPerRun)
 	getEnvironmentVariableOrFlag("MAX_BUNDLE_REFERENCES_PER_PAGE", MaxBundleReferencesPerPage)
 	getEnvironmentVariableOrFlag("MAX_ASSET_RESPONSE_BYTES", MaxAssetResponseBytes)
