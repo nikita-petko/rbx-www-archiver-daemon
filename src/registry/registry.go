@@ -36,6 +36,7 @@ type PageDefinition struct {
 	Key                     string   `json:"key"`
 	URL                     string   `json:"url"`
 	Profiles                []string `json:"profiles"`
+	ExpectedStatusCode      int      `json:"expected_status_code,omitempty"`
 	ExpectedControlPageName string   `json:"expected_control_page_name,omitempty"`
 	Locale                  string   `json:"locale,omitempty"`
 	Enabled                 *bool    `json:"enabled,omitempty"`
@@ -47,6 +48,7 @@ type Page struct {
 	Key                     string `json:"key"`
 	URL                     string `json:"url"`
 	AccessProfile           string `json:"access_profile"`
+	ExpectedStatusCode      int    `json:"expected_status_code"`
 	ExpectedControlPageName string `json:"expected_control_page_name,omitempty"`
 	Locale                  string `json:"locale,omitempty"`
 	Enabled                 *bool  `json:"enabled,omitempty"`
@@ -157,6 +159,12 @@ func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 		if err := validatePageURL(configured.URL, registry.pageBaseURL, registry.allowedPageDomains); err != nil {
 			return nil, fmt.Errorf("page %q: %w", configured.Key, err)
 		}
+		expectedStatusCode := configured.ExpectedStatusCode
+		if expectedStatusCode == 0 {
+			expectedStatusCode = 200
+		} else if expectedStatusCode < 200 || expectedStatusCode > 599 {
+			return nil, fmt.Errorf("page %q has invalid expected status code %d; must be between 200 and 599", configured.Key, expectedStatusCode)
+		}
 		seenProfiles := make(map[string]struct{}, len(configured.Profiles))
 		for _, profile := range configured.Profiles {
 			if err := validateAccessProfile(profile); err != nil {
@@ -168,6 +176,7 @@ func New(definition Definition, pageNames PageNameMap) (*Registry, error) {
 			seenProfiles[profile] = struct{}{}
 			page := Page{
 				Key: configured.Key, URL: configured.URL, AccessProfile: profile,
+				ExpectedStatusCode:      expectedStatusCode,
 				ExpectedControlPageName: configured.ExpectedControlPageName,
 				Locale:                  configured.Locale, Enabled: configured.Enabled,
 				ArchiveMiscAssets: configured.ArchiveMiscAssets, Note: configured.Note,

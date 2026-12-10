@@ -8,6 +8,7 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("ACCESS_PROFILES", AccessProfiles)
 	getEnvironmentVariableOrFlag("MAX_CONCURRENCY", MaxConcurrency)
 	getEnvironmentVariableOrFlag("MAX_ASSET_CONCURRENCY", MaxAssetConcurrency)
+	getEnvironmentVariableOrFlag("BATCH_MODE", BatchMode)
 	getEnvironmentVariableOrFlag("MAX_ASSETS_PER_RUN", MaxAssetsPerRun)
 	getEnvironmentVariableOrFlag("MAX_BUNDLE_REFERENCES_PER_PAGE", MaxBundleReferencesPerPage)
 	getEnvironmentVariableOrFlag("MAX_ASSET_RESPONSE_BYTES", MaxAssetResponseBytes)

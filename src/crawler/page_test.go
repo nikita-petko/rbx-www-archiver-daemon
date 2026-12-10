@@ -36,6 +36,7 @@ func testPageDefinitions(pages []registry.Page) []registry.PageDefinition {
 	for _, page := range pages {
 		definitions = append(definitions, registry.PageDefinition{
 			Key: page.Key, URL: page.URL, Profiles: []string{page.AccessProfile},
+			ExpectedStatusCode:      page.ExpectedStatusCode,
 			ExpectedControlPageName: page.ExpectedControlPageName, Locale: page.Locale,
 			Enabled: page.Enabled, ArchiveMiscAssets: page.ArchiveMiscAssets, Note: page.Note,
 		})
@@ -379,7 +380,7 @@ func TestProgressTracksBundleAndMapWork(t *testing.T) {
 	var stats pageRunStats
 	done := make(chan error, 1)
 	go func() {
-		done <- runPageWithOptions(context.Background(), site, page, root, RunOptions{}, shared, &stats, work)
+		done <- runPageWithOptions(context.Background(), site, page, root, RunOptions{}, shared, &stats, work, nil)
 	}()
 	select {
 	case <-mapStarted:
@@ -1708,6 +1709,88 @@ func TestRunPagesWithOptionsRespectsConcurrencyLimit(t *testing.T) {
 	}
 }
 
+func TestRunPagesBatchModeFetchesPagesBeforeBundleDependencyWaves(t *testing.T) {
+	var mu sync.Mutex
+	var requests []string
+	pageRequests := map[string]bool{}
+	allPagesFetchedBeforeAssets := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.URL.Path)
+		switch r.URL.Path {
+		case "/one", "/two":
+			pageRequests[r.URL.Path] = true
+		default:
+			if !pageRequests["/one"] || !pageRequests["/two"] {
+				allPagesFetchedBeforeAssets = false
+			}
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/one":
+			_, _ = w.Write([]byte(`<script src="/one.js"></script>`))
+		case "/two":
+			_, _ = w.Write([]byte(`<script src="/two.js"></script>`))
+		case "/one.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`import('/one-dep.js');`))
+		case "/two.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`import('/two-dep.js');`))
+		default:
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`export {};`))
+		}
+	}))
+	defer server.Close()
+
+	pages := []registry.Page{
+		{Key: "one", URL: server.URL + "/one", AccessProfile: registry.Unauthenticated},
+		{Key: "two", URL: server.URL + "/two", AccessProfile: registry.Unauthenticated},
+	}
+	serverURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := registry.New(registry.Definition{
+		AllowedPageDomains:  []string{serverURL.Hostname()},
+		AllowedAssetDomains: []string{serverURL.Hostname()},
+		Pages:               testPageDefinitions(pages),
+	}, registry.PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := RunPagesWithOptions(context.Background(), site, pages, t.TempDir(), RunOptions{
+		BatchMode: true,
+		Limits:    CrawlLimits{MaxAssetConcurrency: 1},
+	}, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !allPagesFetchedBeforeAssets {
+		t.Fatalf("asset fetch began before both pages were fetched: %v", requests)
+	}
+	positions := make(map[string]int, len(requests))
+	for index, request := range requests {
+		positions[request] = index
+	}
+	for _, path := range []string{"/one.js", "/two.js", "/one-dep.js", "/two-dep.js"} {
+		if _, exists := positions[path]; !exists {
+			t.Errorf("missing request %s in %v", path, requests)
+		}
+	}
+	lastRoot := max(positions["/one.js"], positions["/two.js"])
+	firstDependency := min(positions["/one-dep.js"], positions["/two-dep.js"])
+	if firstDependency < lastRoot {
+		t.Fatalf("recursive dependencies were fetched before all roots: %v", requests)
+	}
+}
+
 func TestRunPagesSharesAssetsWithinSecurityBoundaries(t *testing.T) {
 	t.Setenv("ROBLOX_AUTH_COOKIE", "secret-cookie")
 	pages := []registry.Page{
@@ -1843,6 +1926,64 @@ func TestRunPageRecordsHTTPFailureWithoutAdvancingState(t *testing.T) {
 	if failure.RegistryKey != page.Key || failure.AccessProfile != page.AccessProfile ||
 		failure.RequestedURL != server.URL || !strings.Contains(failure.Error, "returned HTTP status 401") {
 		t.Fatalf("failure manifest = %#v", failure)
+	}
+}
+
+func TestRunPageHonorsExpectedHTTPStatus(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		expectedStatus int
+		actualStatus   int
+		wantErr        bool
+	}{
+		{"configured server error", http.StatusInternalServerError, http.StatusInternalServerError, false},
+		{"unexpected success", http.StatusInternalServerError, http.StatusOK, true},
+		{"default success", 0, http.StatusOK, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requestCount atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requestCount.Add(1)
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(test.actualStatus)
+				_, _ = w.Write([]byte("<html><body>response</body></html>"))
+			}))
+			defer server.Close()
+			page := registry.Page{
+				Key: "test-page", URL: server.URL, AccessProfile: registry.Unauthenticated,
+				ExpectedStatusCode: test.expectedStatus,
+			}
+			serverURL, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			site, err := registry.New(registry.Definition{
+				AllowedPageDomains:  []string{serverURL.Hostname()},
+				AllowedAssetDomains: []string{serverURL.Hostname()},
+				Pages:               testPageDefinitions([]registry.Page{page}),
+			}, registry.PageNameMap{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			archiveRoot := t.TempDir()
+			err = RunPage(context.Background(), site, site.EnabledPages()[0], archiveRoot)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("RunPage() error = %v; wantErr %t", err, test.wantErr)
+			}
+			if got := requestCount.Load(); got != 1 {
+				t.Fatalf("page request count = %d; expected response should not be retried", got)
+			}
+			if test.wantErr {
+				if !strings.Contains(err.Error(), "expected 500") {
+					t.Fatalf("RunPage() error = %v; want expected-status mismatch", err)
+				}
+				return
+			}
+			_, metadata := readSnapshotMetadata(t, archiveRoot)
+			if metadata.ResponseStatus != test.actualStatus {
+				t.Fatalf("metadata response status = %d; want %d", metadata.ResponseStatus, test.actualStatus)
+			}
+		})
 	}
 }
 

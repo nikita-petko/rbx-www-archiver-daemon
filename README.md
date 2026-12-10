@@ -121,6 +121,8 @@ produces a separate crawl and archive state. Other page settings apply to all
 listed profiles. Page-name map entries likewise use `profiles`; entries for the
 same URL can specify different names for disjoint profiles. Replace the former
 `access_profile` field with `profiles` in both configuration files.
+Registry pages may set `expected_status_code` (200-599); it defaults to 200.
+The response must match exactly, and an expected status is not retried.
 `--page-keys` and `--access-profiles` (or `PAGE_KEYS` and
 `ACCESS_PROFILES`) accept comma-separated values. An empty page-key list
 selects all enabled pages matching the chosen profiles. Omitted profiles
@@ -134,6 +136,10 @@ against `https://users.roblox.com/v1/users/authenticated` before each batch.
 `--max-asset-concurrency` / `MAX_ASSET_CONCURRENCY` limits concurrent asset
 requests per page run (default `4`; set to `1` for sequential fetching).
 With multiple page runs, total concurrency can reach the product of both limits.
+`--batch-mode` / `BATCH_MODE` fetches all selected pages before processing
+bundles, then fetches each recursive bundle-dependency depth together. This can
+improve throughput across pages but retains page HTML and fetched bundle bodies
+until publication, so it uses more memory. It is disabled by default.
 Identical asset requests are coalesced and successful results are reused within
 each batch, with access profile, locale, credentials, redirect policy,
 validators, and response limit kept separate. The shared cache holds at most
@@ -298,8 +304,9 @@ A specific `/charts/{chartName}` is not configured; the parameterless
 `/users/profile`, `/users/friends`, and `/users/inventory` are already
 configured. The registry uses `/spotlight/horror` as a representative of
 the otherwise identical spotlight pages. Unknown spotlight names redirect to `/request-error?code=404`;
-fallback responses may have an empty page identity. As with all non-200
-responses, actual HTTP 404 responses are failures, not successful snapshots.
+fallback responses may have an empty page identity. Page responses must match
+the registry's `expected_status_code` (default 200); `/request-error` expects
+its default HTTP 500 response. An unexpected HTTP 404 remains a failed page.
 Staging (`www.sitetest1.robloxlabs.com`) and development
 (`www.sitetest3.robloxlabs.com`) are not configured.
 

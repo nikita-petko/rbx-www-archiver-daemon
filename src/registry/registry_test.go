@@ -97,6 +97,13 @@ func TestProductionConfiguration(t *testing.T) {
 			if name, ok := site.ExpectedControlPageName(page); ok != (target.name != "") || name != target.name {
 				t.Errorf("ExpectedControlPageName(%q, %q) = %q, %t; want %q", target.key, profile, name, ok, target.name)
 			}
+			expectedStatus := 200
+			if target.key == "request-error" {
+				expectedStatus = 500
+			}
+			if page.ExpectedStatusCode != expectedStatus {
+				t.Errorf("ExpectedStatusCode(%q, %q) = %d; want %d", target.key, profile, page.ExpectedStatusCode, expectedStatus)
+			}
 		}
 		if len(target.profiles) == 1 {
 			other := Authenticated
@@ -489,6 +496,33 @@ func TestPageEnabledDefaultsToTrueAndCanBeDisabled(t *testing.T) {
 	disabled := false
 	if (Page{Enabled: &disabled}).IsEnabled() {
 		t.Fatal("explicitly disabled page should not be enabled")
+	}
+}
+
+func TestExpectedStatusCodeDefaultsToOKAndRejectsInvalidValues(t *testing.T) {
+	definition := Definition{
+		AllowedPageDomains:  []string{"www.roblox.com"},
+		AllowedAssetDomains: []string{"www.roblox.com"},
+		Pages: []PageDefinition{{
+			Key: "home", URL: "https://www.roblox.com/home", Profiles: []string{Unauthenticated},
+		}},
+	}
+	site, err := New(definition, PageNameMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := site.FindPage("home", Unauthenticated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.ExpectedStatusCode != 200 {
+		t.Fatalf("default expected status = %d; want 200", page.ExpectedStatusCode)
+	}
+	for _, status := range []int{199, 600} {
+		definition.Pages[0].ExpectedStatusCode = status
+		if _, err := New(definition, PageNameMap{}); err == nil || !strings.Contains(err.Error(), "invalid expected status code") {
+			t.Errorf("New() with expected status %d returned %v; want validation error", status, err)
+		}
 	}
 }
 

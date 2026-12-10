@@ -68,6 +68,7 @@ func main() {
 		return crawler.RunPagesWithOptions(ctx, pageRegistry, pages, *flags.ArchiveRoot, crawler.RunOptions{
 			StartedAt:                started,
 			Progress:                 true,
+			BatchMode:                *flags.BatchMode,
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
 			LayoutMode:               mode,

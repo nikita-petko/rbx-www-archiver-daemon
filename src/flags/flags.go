@@ -33,6 +33,9 @@ var (
 	// MaxAssetConcurrency limits simultaneous asset requests per page run.
 	MaxAssetConcurrency = flag.Int("max-asset-concurrency", 4, "Maximum concurrent asset requests per page run. (environment variable: MAX_ASSET_CONCURRENCY)")
 
+	// BatchMode fetches all selected pages before batch-resolving recursive bundle dependencies.
+	BatchMode = flag.Bool("batch-mode", false, "Fetch all selected pages, then resolve and fetch bundle dependencies in batches; uses more memory. (environment variable: BATCH_MODE)")
+
 	// MaxAssetsPerRun bounds unique asset requests and recursive discovery.
 	MaxAssetsPerRun = flag.Int("max-assets-per-run", 100, "Maximum asset requests and discovered assets per page run. (environment variable: MAX_ASSETS_PER_RUN)")
 
@@ -110,6 +113,7 @@ const FlagsUsageString string = `
 	[--page-registry[=config/page-registry.json]] [--page-name-map[=config/path-page-names.json]]
 	[--page-keys[=]] [--access-profiles[=]] [--max-concurrency[=1]] [--archive-root[=archive]] [--git-integration-enabled[=false]]
 	[--max-asset-concurrency[=4]]
+	[--batch-mode[=false]]
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]
 	[--archive-layout[=historical]]

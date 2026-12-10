@@ -108,11 +108,12 @@
     {
       "key": "request-error",
       "url": "/request-error",
+      "expected_status_code": 500,
       "profiles": [
         "unauthenticated",
         "authenticated"
       ],
-      "note": "Empty internal page name"
+      "note": "Empty internal page name; default 500 response is expected"
     },
     {
       "key": "support",
