@@ -218,7 +218,10 @@ func TestCrawlSummaryLogging(t *testing.T) {
 		{"failure", []string{"Result:       failed", "2 selected | 2 started | 0 succeeded | 2 failed | 0 canceled | 0 not started", `Page response: "test-page" (profile="unauthenticated"; HTTP 200)`, `Page response: "second" (profile="unauthenticated"; HTTP 403)`, "1 2xx | 0 3xx | 1 4xx", "Snapshots:    1 published | 1 incomplete", "Source maps:  1 observed | 0 parsed | 0 skipped | 1 unparsed"}, 2, 0},
 		{"canceled", []string{"Result:       canceled", "2 selected | 1 started | 0 succeeded | 0 failed | 1 canceled | 1 not started", `Page request failed: "test-page" (profile="unauthenticated"; no HTTP response)`}, 0, 1},
 		{"single", []string{"Result:       success", "1 selected | 1 started | 1 succeeded | 0 failed | 0 canceled | 0 not started", "Asset I/O:    2 fetches"}, 1, 0},
-		{"failure-record", []string{"Result:       failed", "1 selected | 1 started | 0 succeeded | 1 failed", "1 failure record write failures"}, 0, 0},
+		{"failure-record", []string{
+			"Result:       failed", "1 selected | 1 started | 0 succeeded | 1 failed",
+			`Page response: "test-page" (profile="unauthenticated"; HTTP 403)`, "1 failure record write failures",
+		}, 1, 0},
 		{"invalid-layout", []string{"Result:       failed | layout: invalid", "1 selected | 1 started | 0 succeeded | 1 failed", "Asset I/O:    0 fetches"}, 0, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
