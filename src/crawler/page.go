@@ -221,7 +221,9 @@ func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptio
 			for index, page := range pages {
 				if page.Key == entry.page.Key && page.AccessProfile == entry.page.AccessProfile {
 					stats[index].gitCommit = entryIndex == 0
-					stats[index].commitStateTime += elapsed
+					if entryIndex == 0 {
+						stats[index].commitStateTime += elapsed
+					}
 					break
 				}
 			}
@@ -231,12 +233,11 @@ func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptio
 			syncBatchGitHub(ctx, archiveRoot, options.GitHubConfig, entries, stats, pages)
 		}
 	} else {
-		for _, entry := range entries {
-			for index, page := range pages {
-				if page.Key == entry.page.Key && page.AccessProfile == entry.page.AccessProfile {
-					stats[index].commitStateTime += elapsed
-					break
-				}
+		entry := entries[0]
+		for index, page := range pages {
+			if page.Key == entry.page.Key && page.AccessProfile == entry.page.AccessProfile {
+				stats[index].commitStateTime += elapsed
+				break
 			}
 		}
 	}

@@ -804,6 +804,45 @@ func TestBatchGitAllowsSharedPathsWhenRegistryKeyIsOmitted(t *testing.T) {
 	}
 }
 
+func TestFinishBatchCommitAttributesBatchTimeOnce(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+
+	root := t.TempDir()
+	pages := []registry.Page{
+		{Key: "first", AccessProfile: registry.Unauthenticated},
+		{Key: "second", AccessProfile: registry.Unauthenticated},
+	}
+	entries := make([]batchCommitEntry, len(pages))
+	for i, page := range pages {
+		path := filepath.Join(root, "pages", page.Key, "page.html")
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(page.Key), 0644); err != nil {
+			t.Fatal(err)
+		}
+		state := archive.PageState{
+			RegistryKey: page.Key, AccessProfile: page.AccessProfile,
+			LastSuccessfulCrawlID: "run", CanonicalPageSHA256: page.Key,
+		}
+		if err := archive.WriteBatchPageState(root, state); err != nil {
+			t.Fatal(err)
+		}
+		entries[i] = batchCommitEntry{page: page, paths: []string{path}, state: state}
+	}
+	stats := make([]pageRunStats, len(pages))
+	if err := finishBatchCommit(context.Background(), root, RunOptions{GitIntegrationEnabled: true}, pages, stats, entries); err != nil {
+		t.Fatal(err)
+	}
+	if stats[0].commitStateTime <= 0 || stats[1].commitStateTime != 0 ||
+		!stats[0].gitCommit || stats[1].gitCommit {
+		t.Fatalf("batch commit stats = %#v; want duration and commit assigned once", stats)
+	}
+}
+
 func TestRunPageCurrentViewTracksUpdatesAndRollsBackFailures(t *testing.T) {
 	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
 	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
