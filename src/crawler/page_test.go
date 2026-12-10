@@ -746,6 +746,64 @@ func TestRunPageCommitsCompleteArchiveWhenGitIntegrationEnabled(t *testing.T) {
 	}
 }
 
+func TestBatchGitAllowsSharedPathsWhenRegistryKeyIsOmitted(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
+	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Archive Test")
+	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/one", "/two":
+			name := "First"
+			if r.URL.Path == "/two" {
+				name = "Second"
+			}
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="%s"><script src="/app.js"></script></head></html>`, name)
+		case "/app.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte("window.shared = true;"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	site, first := testRegistry(t, server.URL+"/one", registry.Unauthenticated, "First", false)
+	second := first
+	second.Key = "second"
+	second.URL = server.URL + "/two"
+	root := t.TempDir()
+	options := RunOptions{
+		GitIntegrationEnabled:    true,
+		LayoutMode:               archive.LayoutGit,
+		OmitRegistryKeyFromPaths: true,
+	}
+	if err := RunPagesWithOptions(context.Background(), site, []registry.Page{first, second}, root, options, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, page := range []registry.Page{first, second} {
+		state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+		if err != nil || state == nil || !state.OmitRegistryKeyFromPaths {
+			t.Fatalf("page state for %s = %#v, %v", page.Key, state, err)
+		}
+		if len(state.BundleValidators) != 1 || strings.Contains(state.BundleValidators[0].ArchivePath, page.Key) {
+			t.Fatalf("bundle path for %s = %#v", page.Key, state.BundleValidators)
+		}
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(state.BundleValidators[0].ArchivePath))); err != nil {
+			t.Fatalf("shared bundle for %s: %v", page.Key, err)
+		}
+	}
+	if commits := strings.TrimSpace(string(gitTestOutput(t, root, "rev-list", "--count", "HEAD"))); commits != "1" {
+		t.Fatalf("Git commit count = %s; want one batch commit", commits)
+	}
+	if status := strings.TrimSpace(string(gitTestOutput(t, root, "status", "--porcelain"))); status != "" {
+		t.Fatalf("archive Git status = %q; want clean", status)
+	}
+}
+
 func TestRunPageCurrentViewTracksUpdatesAndRollsBackFailures(t *testing.T) {
 	t.Setenv("GIT_AUTHOR_NAME", "Archive Test")
 	t.Setenv("GIT_AUTHOR_EMAIL", "archive-test@example.invalid")

@@ -585,7 +585,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		stopGitCheck := measureDuration(&stats.gitCheckTime)
 		checkPaths := prepared.CheckPaths()
 		if options.Batch != nil {
-			checkPaths = checkPathsExcludingCombinedSources(checkPaths)
+			checkPaths = checkPathsExcludingBatchChanges(checkPaths, options.Batch.entries)
 		}
 		err := archive.CheckArchivePathsClean(ctx, archiveRoot, checkPaths)
 		stopGitCheck()
@@ -705,7 +705,13 @@ func syncGitHub(ctx context.Context, archiveRoot string, config archive.GitHubCo
 	glog.V(51).Infof("GitHub sync finished page=%q profile=%s crawl=%s status=%s", page.Key, page.AccessProfile, crawlID, status.Status)
 }
 
-func checkPathsExcludingCombinedSources(paths []string) []string {
+func checkPathsExcludingBatchChanges(paths []string, entries []batchCommitEntry) []string {
+	publishedPaths := make([]string, 0)
+	for _, entry := range entries {
+		for _, path := range entry.paths {
+			publishedPaths = append(publishedPaths, filepath.Clean(path))
+		}
+	}
 	filtered := make([]string, 0, len(paths))
 	for _, path := range paths {
 		clean := filepath.ToSlash(filepath.Clean(path))
@@ -713,9 +719,26 @@ func checkPathsExcludingCombinedSources(paths []string) []string {
 			strings.Contains(clean, "/sources/") || strings.HasSuffix(clean, "/sources") {
 			continue
 		}
+		absolute := filepath.Clean(path)
+		overlapsPublishedPath := false
+		for _, published := range publishedPaths {
+			if pathWithin(published, absolute) {
+				overlapsPublishedPath = true
+				break
+			}
+		}
+		if overlapsPublishedPath {
+			continue
+		}
 		filtered = append(filtered, path)
 	}
 	return filtered
+}
+
+func pathWithin(parent, child string) bool {
+	relative, err := filepath.Rel(parent, child)
+	return err == nil && (relative == "." ||
+		(relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))))
 }
 
 func lockArchiveGitRun(root string) (func(), error) {
