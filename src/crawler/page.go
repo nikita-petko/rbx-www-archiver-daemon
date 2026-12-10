@@ -645,7 +645,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 				page: page, paths: prepared.Paths(), state: nextState, crawl: metadata.CrawlID,
 				previousState: previousStateData, stateExisted: stateExisted,
 			})
-			if err := archive.WritePageState(archiveRoot, nextState); err != nil {
+			if err := archive.WriteBatchPageState(archiveRoot, nextState); err != nil {
 				stopCommit()
 				return fmt.Errorf("archive page %q succeeded, but updating last-success state failed: %w", page.Key, err)
 			}

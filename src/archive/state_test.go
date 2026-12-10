@@ -7,6 +7,21 @@ import (
 	"time"
 )
 
+func TestWriteBatchPageStateDoesNotChangePersistedData(t *testing.T) {
+	root := t.TempDir()
+	state := testPageState("batch-run")
+	if err := WriteBatchPageState(root, state); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := ReadPageState(root, state.RegistryKey, state.AccessProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted == nil || persisted.LastSuccessfulCrawlID != "batch-run" {
+		t.Fatalf("batch state = %#v", persisted)
+	}
+}
+
 func TestPageStatePersistsAndComparesChangesSeparately(t *testing.T) {
 	first := PageMetadata{
 		CrawlID:                 "run-1",

@@ -167,6 +167,14 @@ func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (Pa
 }
 
 func WritePageState(root string, state PageState) error {
+	return writePageState(root, state, true)
+}
+
+func WriteBatchPageState(root string, state PageState) error {
+	return writePageState(root, state, false)
+}
+
+func writePageState(root string, state PageState, syncFile bool) error {
 	if strings.TrimSpace(root) == "" || state.RegistryKey == "" || state.AccessProfile == "" {
 		return fmt.Errorf("archive root, registry key, and access profile are required")
 	}
@@ -195,9 +203,11 @@ func WritePageState(root string, state PageState) error {
 		_ = file.Close()
 		return fmt.Errorf("write page state: %w", err)
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return fmt.Errorf("sync page state: %w", err)
+	if syncFile {
+		if err := file.Sync(); err != nil {
+			_ = file.Close()
+			return fmt.Errorf("sync page state: %w", err)
+		}
 	}
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("close page state: %w", err)
