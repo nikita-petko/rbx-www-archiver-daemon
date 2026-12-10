@@ -125,7 +125,10 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	started := runStart(options)
 	stats := make([]pageRunStats, len(pages))
 	sharedAssets := newSharedAssetFetches()
-	defer func() { logRunSummary(started, pages, stats, sharedAssets, options, maxConcurrency, runErr) }()
+	defer func() {
+		sharedAssets.clearCache()
+		logRunSummary(started, pages, stats, sharedAssets, options, maxConcurrency, runErr)
+	}()
 	if maxConcurrency < 1 {
 		return fmt.Errorf("maximum page concurrency must be greater than zero")
 	}
@@ -140,7 +143,7 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	memoryBudget := newAssetMemoryBudget(limits.MaxCommittedMemoryBytes)
 	sharedAssets.memory = memoryBudget
 	if memoryBudget != nil {
-		sharedAssets.cacheAssets = false
+		memoryBudget.evict = sharedAssets.evictCached
 	}
 	defer memoryBudget.close()
 	options.Batch = &batchPublication{}
@@ -620,6 +623,7 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	var work *pageProgress
 	defer func() {
 		stats[0].err = runErr
+		sharedAssets.clearCache()
 		logRunSummary(started, []registry.Page{page}, stats, sharedAssets, options, 1, runErr)
 	}()
 	limits, err := options.Limits.resolved()
@@ -630,7 +634,7 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	memoryBudget = newAssetMemoryBudget(limits.MaxCommittedMemoryBytes)
 	sharedAssets.memory = memoryBudget
 	if memoryBudget != nil {
-		sharedAssets.cacheAssets = false
+		memoryBudget.evict = sharedAssets.evictCached
 	}
 	if options.Progress {
 		sharedAssets.progress = startCrawlProgress(1, sharedAssets)
@@ -720,7 +724,11 @@ func releaseCapturedAssetBuffers(input *preparedPage, prepared *archive.Prepared
 	input.budget.fetched = nil
 	input.budget.mu.Unlock()
 	if input.budget.memory != nil {
-		input.budget.memory.release(retained, input.budget)
+		if input.budget.shared != nil {
+			input.budget.shared.releasePageMemory(input.budget, retained)
+		} else {
+			input.budget.memory.release(retained, input.budget)
+		}
 	}
 }
 
@@ -1837,9 +1845,15 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 				validatorMismatch = true
 			}
 			if !hasValidator || readErr != nil || validatorMismatch {
-				resource.Status = "failed"
-				resource.Error = "304 response did not validate the previous archived bundle"
-				fetchStatus = "failed"
+				const validationError = "304 response did not validate the previous archived bundle"
+				budget.mu.Lock()
+				delete(budget.fetched, item.reference.URL)
+				budget.mu.Unlock()
+				resource = fetchAsset(ctx, site, page, pageURL, pageHeaders, item.reference.URL, budget, nil)
+				if resource.Status != "archived" && resource.Error != "" {
+					resource.Error = validationError + "; unconditional retry failed: " + resource.Error
+				}
+				fetchStatus = resource.Status
 			} else {
 				resource.Status = "archived"
 				resource.Content = content
@@ -2271,6 +2285,10 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 			headers.Set("If-Modified-Since", validators.lastModified)
 		}
 	}
+	origin := ""
+	if page.AccessProfile == registry.Authenticated {
+		origin = pageURL.Host
+	}
 
 	budget.mu.Lock()
 	stopWake := context.AfterFunc(ctx, func() {
@@ -2342,14 +2360,18 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	}
 	budget.mu.Unlock()
 	var bytesRead int64
+	var fetched assetFlightResult
 	memoryReserved := false
 	defer func() {
 		budget.mu.Lock()
 		budget.reserved -= reservation
 		budget.totalBytes += bytesRead
 		if memoryReserved {
-			retained := int64(len(result.Content))
-			budget.memoryBytes += retained
+			var retained int64
+			if !fetched.fromCache {
+				retained = int64(len(result.Content))
+				budget.memoryBytes += retained
+			}
 			budget.memory.commit(reservation, retained)
 		}
 		delete(budget.inflight, assetURL)
@@ -2358,11 +2380,31 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		budget.mu.Unlock()
 	}()
 	if budget.memory != nil {
+		if !budget.memory.acquirePage(ctx, budget) {
+			result = fetchedResource{Status: "skipped", Error: "asset response does not fit the configured memory budget"}
+			if err := ctx.Err(); err != nil {
+				result.Error = "crawl context canceled while waiting for memory"
+			}
+			budget.mu.Lock()
+			budget.requests--
+			budget.mu.Unlock()
+			return result
+		}
+		if budget.shared != nil {
+			key := sharedAssetKey(assetURL, page.AccessProfile, origin, headers, responseLimit)
+			if cached, ok := budget.shared.cachedResult(key, budget); ok {
+				fetched = cached
+				bytesRead = cached.bytesRead
+				result = cached.resource
+				return result
+			}
+		}
 		if !budget.memory.reserve(ctx, reservation, budget.memoryBytes, budget) {
 			result = fetchedResource{Status: "skipped", Error: "asset response does not fit the configured memory budget"}
 			if err := ctx.Err(); err != nil {
 				result.Error = "crawl context canceled while waiting for memory"
 			}
+			budget.memory.release(0, budget)
 			budget.mu.Lock()
 			budget.requests--
 			budget.mu.Unlock()
@@ -2375,15 +2417,12 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		resource, read := fetchAssetHTTP(ctx, site, page, pageURL, assetURL, headers, validators, responseLimit)
 		return assetFlightResult{resource: resource, bytesRead: read}
 	}
-	var fetched assetFlightResult
 	if budget.shared == nil {
 		fetched = fetch()
 	} else {
-		origin := ""
-		if page.AccessProfile == registry.Authenticated {
-			origin = pageURL.Host
-		}
-		fetched = budget.shared.fetch(ctx, sharedAssetKey(assetURL, page.AccessProfile, origin, headers, responseLimit), fetch)
+		fetched = budget.shared.fetchWithBudget(
+			ctx, sharedAssetKey(assetURL, page.AccessProfile, origin, headers, responseLimit), budget, fetch,
+		)
 	}
 	bytesRead = fetched.bytesRead
 	result = fetched.resource

@@ -54,7 +54,15 @@ func layoutBundlePath(mode LayoutMode, metadata PageMetadata, bundle BundleMetad
 	if bundleKey == "" {
 		bundleKey = bundle.BundleName
 	}
-	path := filepath.Join("bundles", safeSegment(bundleKey), safeSegment(metadata.AccessProfile))
+	path := filepath.Join("bundles", safeSegment(bundleKey))
+	if mode == LayoutGit {
+		assetType := bundle.AssetType
+		if assetType == "" {
+			assetType = "javascript"
+		}
+		path = filepath.Join(path, safeSegment(assetType))
+	}
+	path = filepath.Join(path, safeSegment(metadata.AccessProfile))
 	if !omitRegistryKey {
 		path = filepath.Join(path, safeSegment(metadata.RegistryKey))
 	}

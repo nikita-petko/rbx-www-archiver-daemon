@@ -109,6 +109,26 @@ func CheckArchivePathsClean(ctx context.Context, root string, paths []string) er
 	}
 	for len(existing) > 0 {
 		count := gitPathBatchSize(existing)
+		trackedArgs := append([]string{"--literal-pathspecs", "ls-files", "-z", "--"}, existing[:count]...)
+		tracked, err := runGit(ctx, rootPath, trackedArgs...)
+		if err != nil {
+			return fmt.Errorf("check tracked archive paths: %w", err)
+		}
+		trackedPaths := bytes.Split(tracked, []byte{0})
+		for len(trackedPaths) > 0 {
+			for len(trackedPaths) > 0 && len(trackedPaths[len(trackedPaths)-1]) == 0 {
+				trackedPaths = trackedPaths[:len(trackedPaths)-1]
+			}
+			if len(trackedPaths) == 0 {
+				break
+			}
+			trackedCount := gitPathBatchSizeBytes(trackedPaths)
+			refreshArgs := append([]string{"update-index", "--refresh", "--"}, bytePathsToStrings(trackedPaths[:trackedCount])...)
+			if _, err := runGit(ctx, rootPath, refreshArgs...); err != nil && !strings.Contains(err.Error(), "needs update") {
+				return fmt.Errorf("refresh archive Git index: %w", err)
+			}
+			trackedPaths = trackedPaths[trackedCount:]
+		}
 		args := append([]string{"--literal-pathspecs", "status", "--porcelain", "--untracked-files=all", "--ignored", "--"}, existing[:count]...)
 		status, err := runGit(ctx, rootPath, args...)
 		if err != nil {
@@ -120,6 +140,27 @@ func CheckArchivePathsClean(ctx context.Context, root string, paths []string) er
 		existing = existing[count:]
 	}
 	return nil
+}
+
+func gitPathBatchSizeBytes(paths [][]byte) int {
+	maxArgumentBytes := gitPathArgumentLimit()
+	size := 0
+	for index, path := range paths {
+		pathSize := len(path) + 1
+		if index > 0 && size+pathSize > maxArgumentBytes {
+			return index
+		}
+		size += pathSize
+	}
+	return len(paths)
+}
+
+func bytePathsToStrings(paths [][]byte) []string {
+	result := make([]string, len(paths))
+	for index, path := range paths {
+		result[index] = string(path)
+	}
+	return result
 }
 
 func gitPathBatchSize(paths []string) int {

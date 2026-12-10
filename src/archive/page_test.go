@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +59,44 @@ func TestWritePagePreservesRawHTMLAndMetadata(t *testing.T) {
 
 	if _, err := WritePage(root, metadata, rawHTML); err == nil {
 		t.Fatal("WritePage() allowed a snapshot to be overwritten")
+	}
+}
+
+func TestWritePageSortsBundlesAlphabetically(t *testing.T) {
+	root := t.TempDir()
+	metadata := PageMetadata{
+		CrawlID: "run-1", RegistryKey: "home", AccessProfile: "unauthenticated",
+		ObservedInternalPageName: "Home", IdentityClassification: IdentityControl,
+		Bundles: []BundleMetadata{
+			{BundleName: "Zeta", URL: "https://example.test/z.js"},
+			{BundleName: "Alpha", AssetType: "javascript", URL: "https://example.test/a.js"},
+			{BundleName: "Alpha", AssetType: "css", URL: "https://example.test/a.css"},
+			{BundleName: "Beta", URL: "https://example.test/b.js"},
+		},
+	}
+
+	path, err := WritePage(root, metadata, []byte("<html></html>"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(path, "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got PageMetadata
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, len(got.Bundles))
+	for i, bundle := range got.Bundles {
+		names[i] = bundle.BundleName
+	}
+	want := []string{"Alpha", "Alpha", "Beta", "Zeta"}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("bundle names = %#v; want %#v", names, want)
+	}
+	if got.Bundles[0].AssetType != "css" || got.Bundles[1].AssetType != "javascript" {
+		t.Fatalf("same-name bundles not deterministically ordered: %#v", got.Bundles[:2])
 	}
 }
 

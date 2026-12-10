@@ -16,14 +16,20 @@ func TestLayoutBundlePathOmitsHashInGitMode(t *testing.T) {
 	}
 	bundle := BundleMetadata{
 		BundleName: "AppBundle", BundleKey: "AppBundle___1234_m", URL: "https://www.roblox.com/app.js",
+		AssetType: "javascript",
 	}
 	gitPath := layoutBundlePath(LayoutGit, metadata, bundle, false)
-	if gitPath != filepath.Join("bundles", "AppBundle___1234_m", "unauthenticated", "home") {
+	if gitPath != filepath.Join("bundles", "AppBundle___1234_m", "javascript", "unauthenticated", "home") {
 		t.Fatalf("Git bundle path = %q", gitPath)
 	}
 	omittedPath := layoutBundlePath(LayoutGit, metadata, bundle, true)
-	if omittedPath != filepath.Join("bundles", "AppBundle___1234_m", "unauthenticated") {
+	if omittedPath != filepath.Join("bundles", "AppBundle___1234_m", "javascript", "unauthenticated") {
 		t.Fatalf("Git bundle path without registry key = %q", omittedPath)
+	}
+	cssBundle := bundle
+	cssBundle.AssetType = "css"
+	if cssPath := layoutBundlePath(LayoutGit, metadata, cssBundle, true); cssPath == omittedPath {
+		t.Fatalf("JavaScript and CSS bundles share archive path %q", cssPath)
 	}
 	otherVariant := bundle
 	otherVariant.BundleKey = "AppBundle___5678_m"
@@ -88,6 +94,116 @@ func TestPrepareLayoutRunCanOmitRegistryKeyFromPaths(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("prepared paths = %#v; want suffix %q", prepared.Paths(), wantSuffix)
+	}
+}
+
+func TestIncompleteGitLayoutKeepsSameNameBundlesSeparate(t *testing.T) {
+	root := t.TempDir()
+	metadata := PageMetadata{
+		CrawlID: "run-1", RegistryKey: "group-details", AccessProfile: "authenticated",
+		IdentityClassification: IdentityControl, ObservedInternalPageName: "GroupDetails",
+		Bundles: []BundleMetadata{
+			{
+				BundleName: "ReactStyleGuide", URL: "https://www.roblox.com/a.js",
+				AssetType: "javascript", FetchStatus: "archived", Content: []byte("window.a = true;"),
+			},
+			{
+				BundleName: "ReactStyleGuide", URL: "https://www.roblox.com/b.js",
+				AssetType: "javascript", FetchStatus: "archived", Content: []byte("window.b = true;"),
+			},
+		},
+	}
+
+	prepared, err := PrepareLayoutRun(root, LayoutGit, metadata, []byte("<html></html>"), nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.Publish(); err != nil {
+		t.Fatalf("publish incomplete archive: %v", err)
+	}
+	if err := prepared.Finish(true); err != nil {
+		t.Fatal(err)
+	}
+
+	var bundlePaths []string
+	bundlePrefix := filepath.Join(root, "failures", "artifacts", "run-1", "bundles")
+	for _, path := range prepared.Paths() {
+		if !strings.HasPrefix(path, bundlePrefix+string(filepath.Separator)) {
+			continue
+		}
+		bundlePaths = append(bundlePaths, path)
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("published bundle %q: %v", path, err)
+		}
+	}
+	if len(bundlePaths) != 2 || bundlePaths[0] == bundlePaths[1] {
+		t.Fatalf("incomplete bundle paths = %#v; want two distinct bundle paths", bundlePaths)
+	}
+}
+
+func TestGitLayoutKeepsSameNameJavaScriptAndCSSBundlesSeparate(t *testing.T) {
+	root := t.TempDir()
+	oldBundleDir := filepath.Join(root, "bundles", "ReactStyleGuide", "authenticated")
+	if err := os.MkdirAll(oldBundleDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldBundleDir, "bundle.css"), []byte("old css"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	previous := &PageState{
+		RegistryKey: "home", AccessProfile: "authenticated",
+		IdentityClassification: IdentityControl, ObservedInternalPageName: "Home",
+		LayoutMode: LayoutGit, OmitRegistryKeyFromPaths: true,
+		BundleValidators: []BundleValidatorState{{
+			ArchivePath: "bundles/ReactStyleGuide/authenticated/bundle.css",
+		}},
+	}
+	metadata := PageMetadata{
+		CrawlID: "run-1", RegistryKey: "home", AccessProfile: "authenticated",
+		IdentityClassification: IdentityControl, ObservedInternalPageName: "Home",
+		Bundles: []BundleMetadata{
+			{
+				BundleName: "ReactStyleGuide", URL: "https://www.roblox.com/app.js",
+				AssetType: "javascript", FetchStatus: "archived", Content: []byte("window.app = true;"),
+			},
+			{
+				BundleName: "ReactStyleGuide", URL: "https://css.roblox.com/app.css",
+				AssetType: "css", FetchStatus: "archived", Content: []byte("body { color: red; }"),
+			},
+		},
+	}
+	prepared, err := PrepareLayoutRunWithPathOptions(
+		root, LayoutGit, metadata, []byte("<html></html>"), nil, previous, true, SourceLayoutDefault, true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.Finish(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(oldBundleDir); !os.IsNotExist(err) {
+		t.Fatalf("legacy bundle path remains after migration: %v", err)
+	}
+
+	if len(prepared.Metadata.Bundles) != 2 {
+		t.Fatalf("published bundle metadata count = %d; want 2", len(prepared.Metadata.Bundles))
+	}
+	wantContent := map[string]string{
+		"javascript": "window.app = true;",
+		"css":        "body { color: red; }",
+	}
+	for _, bundle := range prepared.Metadata.Bundles {
+		path := filepath.Join(root, filepath.FromSlash(bundle.ArchivePath))
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s bundle at %q: %v", bundle.AssetType, path, err)
+		}
+		if string(content) != wantContent[bundle.AssetType] {
+			t.Errorf("%s bundle = %q; want %q", bundle.AssetType, content, wantContent[bundle.AssetType])
+		}
 	}
 }
 

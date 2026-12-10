@@ -115,6 +115,17 @@ func WritePage(root string, metadata PageMetadata, rawHTML []byte, assets ...Mis
 	if len(assets) > 0 && metadata.IdentityClassification != IdentityMisc {
 		return "", fmt.Errorf("misc assets can only be archived for misc page snapshots")
 	}
+	metadata.Bundles = append([]BundleMetadata(nil), metadata.Bundles...)
+	sort.Slice(metadata.Bundles, func(i, j int) bool {
+		left, right := metadata.Bundles[i], metadata.Bundles[j]
+		if left.BundleName != right.BundleName {
+			return left.BundleName < right.BundleName
+		}
+		if left.AssetType != right.AssetType {
+			return left.AssetType < right.AssetType
+		}
+		return left.URL < right.URL
+	})
 
 	identityDirectory := IdentityMisc
 	if metadata.IdentityClassification != IdentityMisc {

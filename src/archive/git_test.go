@@ -298,7 +298,7 @@ func TestCommitPageRunRollsBackStateAndIndexOnCommitFailure(t *testing.T) {
 }
 
 func TestCheckArchivePathsCleanProtectsChanges(t *testing.T) {
-	for _, kind := range []string{"clean", "modified", "deleted", "untracked", "ignored"} {
+	for _, kind := range []string{"clean", "stat-only", "modified", "deleted", "untracked", "ignored"} {
 		t.Run(kind, func(t *testing.T) {
 			setTestGitIdentity(t)
 			root := t.TempDir()
@@ -318,6 +318,11 @@ func TestCheckArchivePathsCleanProtectsChanges(t *testing.T) {
 				paths = append(paths, tracked)
 			}
 			switch kind {
+			case "stat-only":
+				touched := time.Now().Add(time.Minute)
+				if err := os.Chtimes(tracked, touched, touched); err != nil {
+					t.Fatal(err)
+				}
 			case "modified":
 				if err := os.WriteFile(tracked, []byte("changed"), 0o644); err != nil {
 					t.Fatal(err)
@@ -334,7 +339,7 @@ func TestCheckArchivePathsCleanProtectsChanges(t *testing.T) {
 				paths = append(paths, extra)
 			}
 			err := CheckArchivePathsClean(context.Background(), root, paths)
-			if (err == nil) != (kind == "clean") {
+			if (err == nil) != (kind == "clean" || kind == "stat-only") {
 				t.Fatalf("CheckArchivePathsClean() error = %v for %s", err, kind)
 			}
 		})

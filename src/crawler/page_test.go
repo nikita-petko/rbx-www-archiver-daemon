@@ -281,6 +281,103 @@ func TestSharedBundleContentCacheReadsArchiveOnce(t *testing.T) {
 	if shared.bundleBytes != int64(len(content)) {
 		t.Fatalf("cached bundle bytes = %d; want %d", shared.bundleBytes, len(content))
 	}
+	if shared.cacheHits != 9 {
+		t.Fatalf("cache hits = %d; want 9", shared.cacheHits)
+	}
+}
+
+func TestSharedAssetCacheRetainsMemoryWithinBudgetAcrossPages(t *testing.T) {
+	memory := &assetMemoryBudget{maxBytes: 10, changed: make(chan struct{})}
+	shared := newSharedAssetFetches()
+	shared.memory = memory
+	memory.evict = shared.evictCached
+	firstPage := &assetCaptureBudget{memory: memory}
+	if !memory.reserve(context.Background(), 5, 0, firstPage) {
+		t.Fatal("initial asset reservation failed")
+	}
+	key := assetFlightKey{url: "https://cdn.example/shared.js", responseLimit: 10}
+	calls := 0
+	fetch := func() assetFlightResult {
+		calls++
+		return assetFlightResult{
+			resource:  fetchedResource{Status: "archived", Content: []byte("data")},
+			bytesRead: 4,
+		}
+	}
+	result := shared.fetchWithBudget(context.Background(), key, firstPage, fetch)
+	if result.fromCache || calls != 1 {
+		t.Fatalf("initial fetch result = %#v; calls = %d", result, calls)
+	}
+	firstPage.memoryBytes = int64(len(result.resource.Content))
+	memory.commit(5, firstPage.memoryBytes)
+	shared.releasePageMemory(firstPage, firstPage.memoryBytes)
+	if memory.used != 4 || memory.cacheBytes != 4 {
+		t.Fatalf("cached memory accounting = used %d, cache %d; want 4, 4", memory.used, memory.cacheBytes)
+	}
+
+	secondPage := &assetCaptureBudget{memory: memory}
+	if !memory.reserve(context.Background(), 5, 0, secondPage) {
+		t.Fatal("second-page reservation failed")
+	}
+	result = shared.fetchWithBudget(context.Background(), key, secondPage, fetch)
+	if !result.fromCache || calls != 1 {
+		t.Fatalf("cache result = %#v; fetch calls = %d", result, calls)
+	}
+	memory.commit(5, 0)
+	if secondPage.memoryBytes != 4 || memory.used != 4 || memory.cacheBytes != 0 {
+		t.Fatalf("claimed cache accounting = page %d, used %d, cache %d", secondPage.memoryBytes, memory.used, memory.cacheBytes)
+	}
+	shared.releasePageMemory(secondPage, secondPage.memoryBytes)
+	if memory.used != 4 || memory.cacheBytes != 4 {
+		t.Fatalf("released cache accounting = used %d, cache %d; want 4, 4", memory.used, memory.cacheBytes)
+	}
+
+	memory.maxBytes = 4
+	thirdPage := &assetCaptureBudget{memory: memory}
+	if !memory.reserve(context.Background(), 1, 0, thirdPage) {
+		t.Fatal("reservation did not evict cached content to fit")
+	}
+	if memory.used != 0 || memory.cacheBytes != 0 || len(shared.cached) != 0 {
+		t.Fatalf("eviction left cached memory: used %d, cache %d, entries %d", memory.used, memory.cacheBytes, len(shared.cached))
+	}
+	memory.commit(1, 1)
+	memory.release(1, thirdPage)
+}
+
+func TestRunPagesReusesSharedAssetsWithCommittedMemoryLimit(t *testing.T) {
+	var bundleRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/":
+			_, _ = io.WriteString(w, `<html><head><meta name="page-meta" data-internal-page-name="Home"><script src="/shared.js"></script></head></html>`)
+		case "/shared.js":
+			bundleRequests.Add(1)
+			_, _ = io.WriteString(w, "window.shared = true;")
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	defer server.Close()
+	site, first := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	first.Key = "home"
+	second := first
+	second.Key = "login"
+	options := RunOptions{
+		BatchMode:    true,
+		LayoutMode:   archive.LayoutGit,
+		SourceLayout: archive.SourceLayoutSourcesOnly,
+		Limits: CrawlLimits{
+			MaxAssetsPerRun: 10, MaxBundleReferencesPerPage: 10,
+			MaxAssetResponseBytes: 32 << 20, MaxAssetRunBytes: 1 << 20,
+			MaxAssetConcurrency: 2, MaxCommittedMemoryBytes: 1 << 20,
+		},
+	}
+	if err := RunPagesWithOptions(context.Background(), site, []registry.Page{first, second}, t.TempDir(), options, 2); err != nil {
+		t.Fatal(err)
+	}
+	if requests := bundleRequests.Load(); requests != 1 {
+		t.Fatalf("shared bundle requests = %d; want one with memory-bounded caching", requests)
+	}
 }
 
 func TestFormatSummaryBytes(t *testing.T) {
@@ -3018,6 +3115,73 @@ func TestRunPageUsesBundleValidatorAndArchives304BodyFromPriorObservation(t *tes
 	}
 }
 
+func TestRunPageRetriesUnconditionallyWhen304ArchiveContentIsMissing(t *testing.T) {
+	var requestCount atomic.Int32
+	var pageVersion atomic.Int32
+	pageVersion.Store(1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprintf(w, `<html><head><script src="/app.js"></script></head><body>%d</body></html>`, pageVersion.Load())
+			return
+		}
+		switch requestCount.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "application/javascript")
+			w.Header().Set("ETag", `"bundle-v1"`)
+			_, _ = w.Write([]byte("window.bundle = 'stable';"))
+		case 2:
+			if got := r.Header.Get("If-None-Match"); got != `"bundle-v1"` {
+				t.Errorf("conditional retry If-None-Match = %q; want stored ETag", got)
+			}
+			w.Header().Set("ETag", `"bundle-v1"`)
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			if got := r.Header.Get("If-None-Match"); got != "" {
+				t.Errorf("unconditional retry If-None-Match = %q; want empty", got)
+			}
+			w.Header().Set("Content-Type", "application/javascript")
+			w.Header().Set("ETag", `"bundle-v1"`)
+			_, _ = w.Write([]byte("window.bundle = 'recovered';"))
+		}
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	root := t.TempDir()
+	if err := RunPage(context.Background(), site, page, root); err != nil {
+		t.Fatal(err)
+	}
+	first, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil || first == nil || len(first.BundleValidators) != 1 {
+		t.Fatalf("first page state = %#v, %v", first, err)
+	}
+	if err := os.Remove(filepath.Join(root, filepath.FromSlash(first.BundleValidators[0].ArchivePath))); err != nil {
+		t.Fatal(err)
+	}
+
+	pageVersion.Store(2)
+	if err := RunPage(context.Background(), site, page, root); err != nil {
+		t.Fatal(err)
+	}
+	if got := requestCount.Load(); got != 3 {
+		t.Fatalf("bundle request count = %d; want 3", got)
+	}
+	second, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
+	if err != nil || second == nil {
+		t.Fatalf("second page state = %#v, %v", second, err)
+	}
+	metadata := readSnapshotMetadataForCrawl(t, root, second.LastSuccessfulCrawlID)
+	if metadata.BundleCaptureStatus != "complete" || len(metadata.Bundles) != 1 ||
+		metadata.Bundles[0].FetchStatus != "archived" || metadata.Bundles[0].ResponseStatus != http.StatusOK {
+		t.Fatalf("recovered bundle metadata = %#v", metadata.Bundles)
+	}
+	body, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(metadata.Bundles[0].ArchivePath)))
+	if err != nil || string(body) != "window.bundle = 'recovered';" {
+		t.Fatalf("recovered bundle body = %q, %v", body, err)
+	}
+}
+
 func TestRunPageValidatesWeakAndStrongBundleETags(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -3045,14 +3209,19 @@ func TestRunPageValidatesWeakAndStrongBundleETags(t *testing.T) {
 					_, _ = fmt.Fprintf(w, `<html><head><script src="/app.js"></script></head><body>%d</body></html>`, pageVersion.Load())
 					return
 				}
-				if requestCount.Add(1) == 1 {
+				currentRequest := requestCount.Add(1)
+				if currentRequest == 1 {
 					w.Header().Set("Content-Type", "application/javascript")
 					w.Header().Set("ETag", tt.stored)
 					_, _ = w.Write([]byte("window.bundle = 'stable';"))
 					return
 				}
-				if got := r.Header.Get("If-None-Match"); got != tt.stored {
-					t.Errorf("If-None-Match = %q; want %q", got, tt.stored)
+				if currentRequest == 2 {
+					if got := r.Header.Get("If-None-Match"); got != tt.stored {
+						t.Errorf("If-None-Match = %q; want %q", got, tt.stored)
+					}
+				} else if got := r.Header.Get("If-None-Match"); got != "" {
+					t.Errorf("unconditional retry If-None-Match = %q; want empty", got)
 				}
 				if tt.response != "" {
 					w.Header().Set("ETag", tt.response)
