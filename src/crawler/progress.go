@@ -156,30 +156,30 @@ func (p *crawlProgress) render(width, height int) error {
 	}
 	line := progressLine(width, percent, p.totalPages, p.completed.Load(), p.failed.Load(), p.active.Load(),
 		p.bundleDone.Load(), p.bundles.Load(), p.mapDone.Load(), p.maps.Load(),
-		p.waiting.Load(), p.publishing.Load(), fetches, inflight, hits, joins, readBytes, time.Since(p.started))
+		p.waiting.Load(), p.publishing.Load(), fetches, inflight, hits, joins, readBytes, formatProgressMemory(p.shared), time.Since(p.started))
 	_, err := fmt.Fprintf(os.Stderr, "\x1b7\x1b[%d;1H\x1b[2K%s\x1b8", height, line)
 	return err
 }
 
-func progressLine(width int, percent, total, completed, failed, active, bundleDone, bundles, mapDone, maps, waiting, publishing int64, fetches, inflight, hits, joins int, readBytes int64, elapsed time.Duration) string {
+func progressLine(width int, percent, total, completed, failed, active, bundleDone, bundles, mapDone, maps, waiting, publishing int64, fetches, inflight, hits, joins int, readBytes int64, memory string, elapsed time.Duration) string {
 	percent = max(0, min(100, percent))
 	const barWidth = 10
 	filled := int(percent) * barWidth / 100
-	line := fmt.Sprintf("[%s%s] ~%d%% pages %d/%d active %d fail %d | wait %d publish %d | bundles %d/%d maps %d/%d | fetch %d active %d cache %d+%d read %s | %s",
+	line := fmt.Sprintf("[%s%s] ~%d%% pages %d/%d active %d fail %d | wait %d publish %d | bundles %d/%d maps %d/%d | fetch %d active %d cache %d+%d read %s | mem %s | %s",
 		strings.Repeat("#", filled), strings.Repeat("-", barWidth-filled), percent, completed, total, active, failed,
-		waiting, publishing, bundleDone, bundles, mapDone, maps, fetches, inflight, hits, joins, formatBytes(readBytes), elapsed.Truncate(time.Second))
+		waiting, publishing, bundleDone, bundles, mapDone, maps, fetches, inflight, hits, joins, formatBytes(readBytes), memory, elapsed.Truncate(time.Second))
 	if width <= 1 {
 		return ""
 	}
 	if len(line) >= width {
-		line = fmt.Sprintf("[%s%s] ~%d%% pages %d/%d act %d err %d wait %d pub %d B %d/%d M %d/%d",
+		line = fmt.Sprintf("[%s%s] ~%d%% %d/%d mem %s a%d w%d p%d B%d/%d M%d/%d",
 			strings.Repeat("#", filled), strings.Repeat("-", barWidth-filled), percent, completed, total,
-			active, failed, waiting, publishing, bundleDone, bundles, mapDone, maps)
+			memory, active, waiting, publishing, bundleDone, bundles, mapDone, maps)
 	}
 	if len(line) >= width {
-		line = line[:width-1]
-		if end := strings.LastIndexByte(line, ' '); end > 0 {
-			line = line[:end]
+		line = fmt.Sprintf("%d%% %s", percent, memory)
+		if len(line) >= width {
+			line = line[:width-1]
 		}
 	}
 	return line

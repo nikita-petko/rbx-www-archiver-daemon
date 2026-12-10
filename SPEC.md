@@ -136,6 +136,8 @@ A scheduled job is made up of independent **page × access-profile** runs. Runs 
 
 Use bounded timeouts, retries with backoff for transient failures, a maximum response size, and per-run limits on discovered assets and recursion depth. Respect rate limits and do not retry permanent authorization or policy denials as though they were transient errors.
 
+An optional committed-memory limit, disabled by default, must bound retained asset response buffers across concurrent page runs. Asset fetches wait for buffer capacity to become available, with cancellation honored; buffers are released after their artifacts are staged. Also apply the configured value as a best-effort Go runtime memory limit. This runtime limit is not a hard process-RSS guarantee, and batch capture must avoid retaining prefetched asset bodies in a way that prevents progress.
+
 Only mark a page/profile run complete after its required artifacts and metadata have been written and, when Git integration is enabled, committed successfully. Partial failures or enabled local Git commit failures should be recorded and should not advance a “last successful” marker. Track optional GitHub synchronization separately.
 
 ## 8. Proposed repository architecture

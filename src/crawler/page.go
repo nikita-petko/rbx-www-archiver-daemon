@@ -62,7 +62,6 @@ type batchCommitEntry struct {
 	previousState []byte
 	stateExisted  bool
 	previous      *archive.PageState
-	sources       []archive.RecoveredSource
 	prepared      *archive.PreparedLayoutRun
 }
 
@@ -72,6 +71,7 @@ type CrawlLimits struct {
 	MaxAssetResponseBytes      int64
 	MaxAssetRunBytes           int64
 	MaxAssetConcurrency        int
+	MaxCommittedMemoryBytes    int64
 }
 
 func (limits CrawlLimits) resolved() (CrawlLimits, error) {
@@ -94,8 +94,9 @@ func (limits CrawlLimits) resolved() (CrawlLimits, error) {
 		limits.MaxBundleReferencesPerPage < 1 ||
 		limits.MaxAssetConcurrency < 1 ||
 		limits.MaxAssetResponseBytes < 1 || limits.MaxAssetResponseBytes == int64(^uint64(0)>>1) ||
-		limits.MaxAssetRunBytes < 1 || limits.MaxAssetRunBytes == int64(^uint64(0)>>1) {
-		return CrawlLimits{}, fmt.Errorf("crawl limits must be positive and below their maximum integer values")
+		limits.MaxAssetRunBytes < 1 || limits.MaxAssetRunBytes == int64(^uint64(0)>>1) ||
+		limits.MaxCommittedMemoryBytes < 0 || limits.MaxCommittedMemoryBytes == int64(^uint64(0)>>1) {
+		return CrawlLimits{}, fmt.Errorf("crawl limits must be valid and below their maximum integer values")
 	}
 	return limits, nil
 }
@@ -130,6 +131,17 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	if len(pages) == 0 {
 		return fmt.Errorf("at least one enabled page is required")
 	}
+	limits, err := options.Limits.resolved()
+	if err != nil {
+		return err
+	}
+	options.Limits = limits
+	memoryBudget := newAssetMemoryBudget(limits.MaxCommittedMemoryBytes)
+	sharedAssets.memory = memoryBudget
+	if memoryBudget != nil {
+		sharedAssets.cacheAssets = false
+	}
+	defer memoryBudget.close()
 	options.Batch = &batchPublication{}
 	if options.Progress {
 		sharedAssets.progress = startCrawlProgress(len(pages), sharedAssets)
@@ -139,10 +151,6 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	workerCount := min(maxConcurrency, len(pages))
 	var preparedPages []*preparedPage
 	if options.BatchMode {
-		limits, err := options.Limits.resolved()
-		if err != nil {
-			return err
-		}
 		if err := validateRunOptions(options); err != nil {
 			return err
 		}
@@ -150,7 +158,10 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 			sharedAssets.progress.active.Add(int64(len(pages)))
 		}
 		preparedPages = prepareBatchPages(ctx, site, pages, archiveRoot, options, stats, sharedAssets, limits, workerCount)
-		prefetchTime := prefetchBatchBundles(ctx, site, pages, preparedPages, limits, workerCount)
+		var prefetchTime time.Duration
+		if memoryBudget == nil {
+			prefetchTime = prefetchBatchBundles(ctx, site, pages, preparedPages, limits, workerCount)
+		}
 		var activePages []int
 		for index, input := range preparedPages {
 			if input != nil && input.err == nil && !input.unchanged {
@@ -169,7 +180,7 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 			mode = archive.LayoutHistorical
 		}
 		options.batchSourcesOnly = mode == archive.LayoutGit && options.SourceLayout == archive.SourceLayoutSourcesOnly
-		if options.batchSourcesOnly {
+		if options.batchSourcesOnly && memoryBudget == nil {
 			captureBatchPages(ctx, site, pages, preparedPages, archiveRoot, sharedAssets, stats, workerCount, limits, options.DownloadRobloxSources)
 		}
 	}
@@ -341,8 +352,12 @@ func finishBatchSourcesOnly(ctx context.Context, archiveRoot string, options Run
 
 	updates := make([]archive.BatchSourceContribution, 0, len(entries))
 	for _, entry := range entries {
+		sources, err := entry.prepared.BatchSources()
+		if err != nil {
+			return rollback(nil, fmt.Errorf("read staged source contribution for %s/%s: %w", entry.page.Key, entry.page.AccessProfile, err))
+		}
 		updates = append(updates, archive.BatchSourceContribution{
-			RegistryKey: entry.page.Key, AccessProfile: entry.page.AccessProfile, Sources: entry.sources,
+			RegistryKey: entry.page.Key, AccessProfile: entry.page.AccessProfile, Sources: sources,
 		})
 	}
 	stopPrepare := measureDuration(&stats[firstIndex].prepareTime)
@@ -599,11 +614,23 @@ func RunPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	stats := make([]pageRunStats, 1)
 	stats[0].started = true
 	sharedAssets := newSharedAssetFetches()
+	var memoryBudget *assetMemoryBudget
+	defer memoryBudget.close()
 	var work *pageProgress
 	defer func() {
 		stats[0].err = runErr
 		logRunSummary(started, []registry.Page{page}, stats, sharedAssets, options, 1, runErr)
 	}()
+	limits, err := options.Limits.resolved()
+	if err != nil {
+		return err
+	}
+	options.Limits = limits
+	memoryBudget = newAssetMemoryBudget(limits.MaxCommittedMemoryBytes)
+	sharedAssets.memory = memoryBudget
+	if memoryBudget != nil {
+		sharedAssets.cacheAssets = false
+	}
 	if options.Progress {
 		sharedAssets.progress = startCrawlProgress(1, sharedAssets)
 		defer sharedAssets.progress.close()
@@ -672,6 +699,40 @@ type preparedPage struct {
 	captured      bool
 	unlock        func()
 	err           error
+}
+
+func releaseCapturedAssetBuffers(input *preparedPage, prepared *archive.PreparedLayoutRun, sources *[]archive.RecoveredSource) {
+	if input == nil || input.budget == nil || input.budget.memory == nil {
+		return
+	}
+	clearPageAssetContents(&input.metadata)
+	if prepared != nil {
+		clearPageAssetContents(&prepared.Metadata)
+	}
+	input.sources = nil
+	if sources != nil {
+		*sources = nil
+	}
+	input.budget.mu.Lock()
+	retained := input.budget.memoryBytes
+	input.budget.memoryBytes = 0
+	input.budget.fetched = nil
+	input.budget.mu.Unlock()
+	if input.budget.memory != nil {
+		input.budget.memory.release(retained, input.budget)
+	}
+}
+
+func clearPageAssetContents(metadata *archive.PageMetadata) {
+	for i := range metadata.Bundles {
+		metadata.Bundles[i].Content = nil
+		for j := range metadata.Bundles[i].SourceMaps {
+			metadata.Bundles[i].SourceMaps[j].Content = nil
+		}
+	}
+	for i := range metadata.MiscAssets {
+		metadata.MiscAssets[i].Content = nil
+	}
 }
 
 func prepareBatchPages(ctx context.Context, site *registry.Registry, pages []registry.Page, archiveRoot string, options RunOptions, stats []pageRunStats, sharedAssets *sharedAssetFetches, limits CrawlLimits, concurrency int) []*preparedPage {
@@ -1002,6 +1063,7 @@ func capturePageAssets(ctx context.Context, site *registry.Registry, page regist
 		input.budget = budget
 	}
 	budget.progress = sharedAssets.progress
+	budget.memory = sharedAssets.memory
 	budget.work = work
 	stopCapture := measureDuration(&stats.captureTime)
 	defer stopCapture()
@@ -1118,6 +1180,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	}
 	if !pageInput.captured {
 		if err := capturePageAssets(ctx, site, page, archiveRoot, limits, sharedAssets, stats, work, pageInput, options.DownloadRobloxSources); err != nil {
+			releaseCapturedAssetBuffers(pageInput, nil, nil)
 			return err
 		}
 	}
@@ -1126,10 +1189,18 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	recoveredSources := pageInput.sources
 	previousState := pageInput.previous
 	complete := pageInput.complete
+	var prepared *archive.PreparedLayoutRun
+	releasedAssetBuffers := false
+	releaseAssetBuffers := func() {
+		if !releasedAssetBuffers {
+			releaseCapturedAssetBuffers(pageInput, prepared, &recoveredSources)
+			releasedAssetBuffers = true
+		}
+	}
+	defer releaseAssetBuffers()
 	if err := os.MkdirAll(archiveRoot, 0755); err != nil {
 		return fmt.Errorf("create archive root: %w", err)
 	}
-	var prepared *archive.PreparedLayoutRun
 	if options.batchSourcesOnly {
 		stopPrepare := measureDuration(&stats.prepareTime)
 		prepared, err = archive.PrepareLayoutRunWithoutCombinedSourceTree(archiveRoot, mode, metadata, rawHTML, recoveredSources, previousState, complete, options.SourceLayout, options.OmitRegistryKeyFromPaths)
@@ -1180,6 +1251,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 			return fmt.Errorf("prepare page archive: %w", err)
 		}
 	}
+	releaseAssetBuffers()
 	stats.sourceTreePrepared = complete && !options.batchSourcesOnly
 	stats.sourceTreeReused = prepared.SourceTreeReused
 	published := false
@@ -1271,7 +1343,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 		options.Batch.entries = append(options.Batch.entries, batchCommitEntry{
 			page: page, paths: prepared.Paths(), state: nextState, crawl: metadata.CrawlID,
 			previousState: previousStateData, stateExisted: stateExisted, previous: previousState,
-			sources: recoveredSources, prepared: prepared,
+			prepared: prepared,
 		})
 		stopCommit()
 		published = true
@@ -1493,17 +1565,19 @@ func bundleAssetType(assetType string) string {
 }
 
 type assetCaptureBudget struct {
-	mu         sync.Mutex
-	cond       *sync.Cond
-	requests   int
-	totalBytes int64
-	reserved   int64
-	fetched    map[string]fetchedResource
-	inflight   map[string]bool
-	shared     *sharedAssetFetches
-	progress   *crawlProgress
-	work       *pageProgress
-	limits     CrawlLimits
+	mu          sync.Mutex
+	cond        *sync.Cond
+	requests    int
+	totalBytes  int64
+	reserved    int64
+	fetched     map[string]fetchedResource
+	inflight    map[string]bool
+	shared      *sharedAssetFetches
+	progress    *crawlProgress
+	work        *pageProgress
+	limits      CrawlLimits
+	memory      *assetMemoryBudget
+	memoryBytes int64
 }
 
 type fetchedResource struct {
@@ -1734,7 +1808,9 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		if resource.Status == "not_modified" {
 			var content []byte
 			var readErr error
-			if budget.shared != nil {
+			if budget.memory != nil {
+				content, readErr = readPreviousBundleContentWithMemory(ctx, archiveRoot, validator, budget.limits.MaxAssetResponseBytes, budget.memory, budget)
+			} else if budget.shared != nil {
 				content, readErr = budget.shared.readBundle(archiveRoot, validator, budget.limits.MaxAssetResponseBytes)
 			} else {
 				content, readErr = readPreviousBundleContent(archiveRoot, validator, budget.limits.MaxAssetResponseBytes)
@@ -2212,13 +2288,39 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 			return resource
 		}
 		available := remaining - budget.reserved
-		desired := budget.limits.MaxAssetResponseBytes + 1
-		if budget.reserved > 0 && available < desired {
-			budget.cond.Wait()
-			continue
+		if budget.memory == nil {
+			desired := budget.limits.MaxAssetResponseBytes + 1
+			if budget.reserved > 0 && available < desired {
+				budget.cond.Wait()
+				continue
+			}
+			reservation = min(desired, available)
+			responseLimit = min(budget.limits.MaxAssetResponseBytes, available)
+		} else {
+			if available < 2 {
+				if budget.reserved > 0 {
+					budget.cond.Wait()
+					continue
+				}
+				resource := fetchedResource{Status: "skipped", Error: "per-run asset byte budget cannot fit a response"}
+				budget.fetched[assetURL] = resource
+				budget.mu.Unlock()
+				return resource
+			}
+			pageAvailable := budget.memory.maxBytes - budget.memoryBytes - budget.reserved
+			if pageAvailable < 2 {
+				if budget.reserved > 0 {
+					budget.cond.Wait()
+					continue
+				}
+				resource := fetchedResource{Status: "skipped", Error: "configured memory budget cannot fit an asset response"}
+				budget.fetched[assetURL] = resource
+				budget.mu.Unlock()
+				return resource
+			}
+			responseLimit = min(budget.limits.MaxAssetResponseBytes, available-1, pageAvailable-1)
+			reservation = responseLimit + 1
 		}
-		reservation = min(desired, available)
-		responseLimit = min(budget.limits.MaxAssetResponseBytes, available)
 		budget.reserved += reservation
 		budget.requests++
 		budget.inflight[assetURL] = true
@@ -2226,15 +2328,34 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 	}
 	budget.mu.Unlock()
 	var bytesRead int64
+	memoryReserved := false
 	defer func() {
 		budget.mu.Lock()
 		budget.reserved -= reservation
 		budget.totalBytes += bytesRead
+		if memoryReserved {
+			retained := int64(len(result.Content))
+			budget.memoryBytes += retained
+			budget.memory.commit(reservation, retained)
+		}
 		delete(budget.inflight, assetURL)
 		budget.fetched[assetURL] = result
 		budget.cond.Broadcast()
 		budget.mu.Unlock()
 	}()
+	if budget.memory != nil {
+		if !budget.memory.reserve(ctx, reservation, budget.memoryBytes, budget) {
+			result = fetchedResource{Status: "skipped", Error: "asset response does not fit the configured memory budget"}
+			if err := ctx.Err(); err != nil {
+				result.Error = "crawl context canceled while waiting for memory"
+			}
+			budget.mu.Lock()
+			budget.requests--
+			budget.mu.Unlock()
+			return result
+		}
+		memoryReserved = true
+	}
 
 	fetch := func() assetFlightResult {
 		resource, read := fetchAssetHTTP(ctx, site, page, pageURL, assetURL, headers, validators, responseLimit)
@@ -2251,7 +2372,8 @@ func fetchAsset(ctx context.Context, site *registry.Registry, page registry.Page
 		fetched = budget.shared.fetch(ctx, sharedAssetKey(assetURL, page.AccessProfile, origin, headers, responseLimit), fetch)
 	}
 	bytesRead = fetched.bytesRead
-	return fetched.resource
+	result = fetched.resource
+	return result
 }
 
 func fetchAssetHTTP(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, assetURL string, headers nethttp.Header, validators *assetValidators, responseLimit int64) (fetchedResource, int64) {
@@ -2341,6 +2463,10 @@ func weakETagsMatch(first, second string) bool {
 }
 
 func readPreviousBundleContent(root string, state archive.BundleValidatorState, responseLimit int64) ([]byte, error) {
+	return readPreviousBundleContentWithMemory(context.Background(), root, state, responseLimit, nil, nil)
+}
+
+func readPreviousBundleContentWithMemory(ctx context.Context, root string, state archive.BundleValidatorState, responseLimit int64, memory *assetMemoryBudget, budget *assetCaptureBudget) ([]byte, error) {
 	if state.SHA256 == "" || state.ArchivePath == "" ||
 		filepath.IsAbs(state.ArchivePath) || strings.Contains(state.ArchivePath, "\\") {
 		return nil, fmt.Errorf("previous bundle path or digest is invalid")
@@ -2374,6 +2500,31 @@ func readPreviousBundleContent(root string, state archive.BundleValidatorState, 
 	}
 	defer file.Close()
 
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat previous bundle: %w", err)
+	}
+	size := info.Size()
+	if size > responseLimit {
+		return nil, fmt.Errorf("previous bundle exceeds the asset response limit")
+	}
+	if memory != nil {
+		budget.mu.Lock()
+		pageRetained := budget.memoryBytes
+		budget.mu.Unlock()
+		if !memory.reserve(ctx, size, pageRetained, budget) {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("wait for memory to read previous bundle: %w", err)
+			}
+			return nil, fmt.Errorf("previous bundle does not fit the configured memory budget")
+		}
+	}
+	var memoryCommitted bool
+	defer func() {
+		if memory != nil && !memoryCommitted {
+			memory.commit(size, 0)
+		}
+	}()
 	content, err := io.ReadAll(io.LimitReader(file, responseLimit+1))
 	if err != nil {
 		return nil, fmt.Errorf("read previous bundle: %w", err)
@@ -2384,6 +2535,13 @@ func readPreviousBundleContent(root string, state archive.BundleValidatorState, 
 	digest := sha256.Sum256(content)
 	if hex.EncodeToString(digest[:]) != state.SHA256 {
 		return nil, fmt.Errorf("previous bundle digest does not match page state")
+	}
+	if memory != nil {
+		memory.commit(size, int64(len(content)))
+		memoryCommitted = true
+		budget.mu.Lock()
+		budget.memoryBytes += int64(len(content))
+		budget.mu.Unlock()
 	}
 	return content, nil
 }

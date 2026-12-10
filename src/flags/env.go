@@ -14,6 +14,7 @@ func applyEnvironmentVariableFlags() {
 	getEnvironmentVariableOrFlag("MAX_BUNDLE_REFERENCES_PER_PAGE", MaxBundleReferencesPerPage)
 	getEnvironmentVariableOrFlag("MAX_ASSET_RESPONSE_BYTES", MaxAssetResponseBytes)
 	getEnvironmentVariableOrFlag("MAX_ASSET_RUN_BYTES", MaxAssetRunBytes)
+	getEnvironmentVariableOrFlag("MAX_COMMITTED_MEMORY_BYTES", MaxCommittedMemoryBytes)
 	getEnvironmentVariableOrFlag("ARCHIVE_LAYOUT", ArchiveLayout)
 	getEnvironmentVariableOrFlag("OMIT_REGISTRY_KEY_FROM_PATHS", OmitRegistryKeyFromPaths)
 	getEnvironmentVariableOrFlag("SOURCE_LAYOUT", SourceLayout)

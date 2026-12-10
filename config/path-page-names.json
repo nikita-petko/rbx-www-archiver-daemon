@@ -269,7 +269,7 @@
     },
     {
       "url": "/communities/configure",
-      "expected_control_page_name": "GroupConfigure",
+      "expected_control_page_name": "ConfigureConfigure",
       "profiles": [
         "authenticated"
       ]
@@ -351,7 +351,7 @@
     },
     {
       "url": "/sponsorships/list",
-      "expected_control_page_name": "NativeAdLists",
+      "expected_control_page_name": "NativeAdsList",
       "profiles": [
         "authenticated"
       ]

@@ -35,6 +35,8 @@ type sharedAssetFetches struct {
 	cacheHits    int
 	joined       int
 	progress     *crawlProgress
+	memory       *assetMemoryBudget
+	cacheAssets  bool
 	bundleMu     sync.Mutex
 	bundleCached map[string][]byte
 	bundleBytes  int64
@@ -45,6 +47,7 @@ func newSharedAssetFetches() *sharedAssetFetches {
 		inflight:     make(map[assetFlightKey]*assetFlight),
 		cached:       make(map[assetFlightKey]assetFlightResult),
 		bundleCached: make(map[string][]byte),
+		cacheAssets:  true,
 	}
 }
 
@@ -75,7 +78,7 @@ func (shared *sharedAssetFetches) fetch(ctx context.Context, key assetFlightKey,
 	shared.mu.Lock()
 	shared.readBytes += result.bytesRead
 	flight.result = result
-	if (result.resource.Status == "archived" || result.resource.Status == "not_modified") &&
+	if shared.cacheAssets && (result.resource.Status == "archived" || result.resource.Status == "not_modified") &&
 		len(shared.cached) < 1024 && result.bytesRead <= maxAssetRunBytes-shared.bytes {
 		shared.cached[key] = result
 		shared.bytes += result.bytesRead
@@ -89,7 +92,7 @@ func (shared *sharedAssetFetches) fetch(ctx context.Context, key assetFlightKey,
 func (shared *sharedAssetFetches) readBundle(root string, state archive.BundleValidatorState, responseLimit int64) ([]byte, error) {
 	key := state.ArchivePath
 	shared.bundleMu.Lock()
-	if content, ok := shared.bundleCached[key]; ok {
+	if content, ok := shared.bundleCached[key]; shared.cacheAssets && ok {
 		shared.bundleMu.Unlock()
 		return append([]byte(nil), content...), nil
 	}
@@ -100,7 +103,7 @@ func (shared *sharedAssetFetches) readBundle(root string, state archive.BundleVa
 		return nil, err
 	}
 	shared.bundleMu.Lock()
-	if len(shared.bundleCached) < 1024 && int64(len(content)) <= maxAssetRunBytes-shared.bundleBytes {
+	if shared.cacheAssets && len(shared.bundleCached) < 1024 && int64(len(content)) <= maxAssetRunBytes-shared.bundleBytes {
 		shared.bundleCached[key] = append([]byte(nil), content...)
 		shared.bundleBytes += int64(len(content))
 	}

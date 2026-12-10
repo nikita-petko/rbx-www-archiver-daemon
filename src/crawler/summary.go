@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"time"
 
 	"github.com/golang/glog"
@@ -270,6 +271,18 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 	if options.DownloadRobloxSources {
 		robloxSources = "enabled"
 	}
+	memoryLimit := "disabled"
+	if options.Limits.MaxCommittedMemoryBytes > 0 {
+		memoryLimit = formatBytes(options.Limits.MaxCommittedMemoryBytes)
+	}
+	memory := readCrawlMemory(shared)
+	assetMemory := formatBytes(memory.assetUsed) + " retained"
+	if memory.assetReserved > 0 {
+		assetMemory += " + " + formatBytes(memory.assetReserved) + " reserved"
+	}
+	if memory.assetLimit > 0 {
+		assetMemory += " / " + formatBytes(memory.assetLimit)
+	}
 	shared.mu.Lock()
 	fetches, readBytes, hits, joined := shared.fetches, shared.readBytes, shared.cacheHits, shared.joined
 	shared.mu.Unlock()
@@ -278,6 +291,8 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		"  Started:      %s | elapsed: %s\n"+
 		"  Concurrency:  %d pages | %d assets per page\n"+
 		"  Roblox sources: %s\n"+
+		"  Memory cap:   %s retained asset buffers | Go runtime soft limit\n"+
+		"  Memory use:   Go heap %s | runtime sys %s | GC cycles %d | asset buffers %s\n"+
 		"\n"+
 		"  Pages:        %d selected | %d started | %d succeeded | %d failed | %d canceled | %d not started\n"+
 		"  Profiles:     %d authenticated | %d unauthenticated (selected)\n"+
@@ -300,7 +315,8 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		"\n"+
 		"  Git:          %d commits | %d unchanged skipped | %d sync attempts | %d sync failures | %d sync status write failures\n"+
 		"  Errors:       %d finalization failures | %d failure record write failures",
-		result, mode, sourceMode, started.UTC().Format(time.RFC3339), time.Since(started).Round(time.Millisecond), maxConcurrency, assetConcurrency, robloxSources,
+		result, mode, sourceMode, started.UTC().Format(time.RFC3339), time.Since(started).Round(time.Millisecond), maxConcurrency, assetConcurrency, robloxSources, memoryLimit,
+		formatBytes(int64(memory.heapAlloc)), formatBytes(int64(memory.sys)), memory.numGC, assetMemory,
 		len(pages), startedCount, succeeded, failed, canceled, len(pages)-startedCount, auth, unauth,
 		responses, http2xx, http3xx, http4xx, http5xx, httpOther, control, variant, observed, misc,
 		snapshots, incomplete, initial, changed, unchanged, unknown,
@@ -314,6 +330,56 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		gitCheckTime.Round(time.Millisecond), sourceCompareTime.Round(time.Millisecond), publishTime.Round(time.Millisecond), commitStateTime.Round(time.Millisecond),
 		syncTime.Round(time.Millisecond), cleanupTime.Round(time.Millisecond),
 		commits, skipped, syncAttempts, syncFailures, syncStatusFailures, finalizationFailures, failureRecordFailures)
+}
+
+type crawlMemorySnapshot struct {
+	heapAlloc     uint64
+	sys           uint64
+	numGC         uint32
+	assetUsed     int64
+	assetReserved int64
+	assetLimit    int64
+}
+
+func readCrawlMemory(shared *sharedAssetFetches) crawlMemorySnapshot {
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	snapshot := crawlMemorySnapshot{heapAlloc: stats.HeapAlloc, sys: stats.Sys, numGC: stats.NumGC}
+	if shared != nil && shared.memory != nil {
+		shared.memory.mu.Lock()
+		snapshot.assetUsed = shared.memory.used
+		snapshot.assetReserved = shared.memory.reserved
+		snapshot.assetLimit = shared.memory.maxBytes
+		shared.memory.mu.Unlock()
+	}
+	return snapshot
+}
+
+func formatProgressMemory(shared *sharedAssetFetches) string {
+	memory := readCrawlMemory(shared)
+	heap := formatCompactBytes(memory.heapAlloc)
+	assetUsed := formatCompactBytes(uint64(memory.assetUsed))
+	if memory.assetReserved > 0 {
+		assetUsed += "+" + formatCompactBytes(uint64(memory.assetReserved))
+	}
+	if memory.assetLimit > 0 {
+		return fmt.Sprintf("H%s B%s/%s", heap, assetUsed, formatCompactBytes(uint64(memory.assetLimit)))
+	}
+	return fmt.Sprintf("H%s B%s", heap, assetUsed)
+}
+
+func formatCompactBytes(bytes uint64) string {
+	const units = " KMGTPE"
+	size := float64(bytes)
+	unit := 0
+	for size >= 1024 && unit < len(units)-1 {
+		size /= 1024
+		unit++
+	}
+	if unit == 0 {
+		return fmt.Sprintf("%dB", bytes)
+	}
+	return fmt.Sprintf("%.1f%s", size, string(units[unit]))
 }
 
 func formatBytes(bytes int64) string {

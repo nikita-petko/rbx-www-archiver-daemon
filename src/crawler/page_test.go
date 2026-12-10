@@ -302,18 +302,34 @@ func TestFormatSummaryBytes(t *testing.T) {
 }
 
 func TestProgressLineUsesPageCompletionAndDynamicCounts(t *testing.T) {
-	line := progressLine(200, 50, 4, 2, 1, 1, 5, 9, 2, 4, 2, 1, 7, 2, 3, 4, 100, 5*time.Second)
-	for _, expected := range []string{"[#####-----] ~50%", "pages 2/4 active 1 fail 1", "bundles 5/9 maps 2/4", "wait 2 publish 1", "fetch 7 active 2 cache 3+4", "100 B", "5s"} {
+	line := progressLine(200, 50, 4, 2, 1, 1, 5, 9, 2, 4, 2, 1, 7, 2, 3, 4, 100, "H1.0G B2.0M/4.0M", 5*time.Second)
+	for _, expected := range []string{"[#####-----] ~50%", "pages 2/4 active 1 fail 1", "bundles 5/9 maps 2/4", "wait 2 publish 1", "fetch 7 active 2 cache 3+4", "100 B", "mem H1.0G B2.0M/4.0M", "5s"} {
 		if !strings.Contains(line, expected) {
 			t.Errorf("progress %q missing %q", line, expected)
 		}
 	}
-	if got := progressLine(20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); len(got) > 19 {
+	if got := progressLine(20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "H1.0G B0B", 0); len(got) > 19 {
 		t.Errorf("progress overflows terminal: %q", got)
 	}
-	compact := progressLine(80, 50, 54, 2, 1, 8, 400, 2000, 100, 500, 7, 1, 7, 2, 3, 4, 100, 5*time.Second)
-	if !strings.Contains(compact, "wait 7 pub 1") || !strings.Contains(compact, "B 400/2000 M 100/500") {
+	compact := progressLine(80, 50, 54, 2, 1, 8, 400, 2000, 100, 500, 7, 1, 7, 2, 3, 4, 100, "H1.0G B2.0M/4.0M", 5*time.Second)
+	if !strings.Contains(compact, "w7 p1") || !strings.Contains(compact, "B400/2000 M100/500") {
 		t.Errorf("compact progress missing work or publication status: %q", compact)
+	}
+	if !strings.Contains(compact, "H1.0G B2.0M/4.0M") {
+		t.Errorf("compact progress missing memory: %q", compact)
+	}
+}
+
+func TestProgressMemoryShowsHeapAndAssetBufferBudget(t *testing.T) {
+	shared := newSharedAssetFetches()
+	shared.memory = &assetMemoryBudget{
+		maxBytes: 4 << 20,
+		used:     2 << 20,
+		reserved: 1 << 20,
+	}
+	memory := formatProgressMemory(shared)
+	if !strings.HasPrefix(memory, "H") || !strings.Contains(memory, "B2.0M+1.0M/4.0M") {
+		t.Fatalf("progress memory = %q; want heap and asset buffer usage/cap", memory)
 	}
 }
 
@@ -1476,6 +1492,7 @@ func TestRunPagesBuildsBatchSourcesOnlyTreeOnce(t *testing.T) {
 	options := RunOptions{
 		BatchMode: true, LayoutMode: archive.LayoutGit, SourceLayout: archive.SourceLayoutSourcesOnly,
 		GitIntegrationEnabled: true,
+		Limits:                CrawlLimits{MaxCommittedMemoryBytes: 12 << 20},
 	}
 	if err := RunPagesWithOptions(context.Background(), site, pages, root, options, 2); err != nil {
 		t.Fatal(err)
@@ -2499,6 +2516,7 @@ func TestRunPageHonorsConfiguredCrawlLimits(t *testing.T) {
 		{"response size limited", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetResponseBytes: 5}, true, 3},
 		{"run size limited", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetRunBytes: 5}, true, 3},
 		{"sufficient bounds", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetResponseBytes: 1024, MaxAssetRunBytes: 1024}, false, 3},
+		{"committed memory cap", CrawlLimits{MaxBundleReferencesPerPage: 3, MaxAssetsPerRun: 6, MaxAssetRunBytes: 1024, MaxCommittedMemoryBytes: 4 << 20}, false, 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -2525,6 +2543,11 @@ func TestRunPageHonorsConfiguredCrawlLimits(t *testing.T) {
 		Limits: CrawlLimits{MaxAssetConcurrency: -1},
 	}); err == nil {
 		t.Fatal("negative asset concurrency should be rejected")
+	}
+	if err := RunPageWithOptions(context.Background(), site, page, t.TempDir(), RunOptions{
+		Limits: CrawlLimits{MaxCommittedMemoryBytes: -1},
+	}); err == nil {
+		t.Fatal("negative committed-memory limit should be rejected")
 	}
 }
 

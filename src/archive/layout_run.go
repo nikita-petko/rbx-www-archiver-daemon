@@ -376,6 +376,29 @@ func (run *PreparedLayoutRun) CheckPaths() []string {
 	return append(run.Paths(), run.checks...)
 }
 
+func (run *PreparedLayoutRun) BatchSources() ([]RecoveredSource, error) {
+	if run == nil || run.root == "" || run.Metadata.RegistryKey == "" || run.Metadata.AccessProfile == "" {
+		return nil, fmt.Errorf("prepared source contribution is unavailable")
+	}
+	if run.published != len(run.moves) {
+		return nil, fmt.Errorf("prepared source contribution has not been published")
+	}
+	data, err := os.ReadFile(sourceContributionPath(run.root, run.Metadata.RegistryKey, run.Metadata.AccessProfile))
+	if err != nil {
+		return nil, fmt.Errorf("read source contribution: %w", err)
+	}
+	var contribution sourceContribution
+	if err := decodeStrictJSON(data, &contribution); err != nil {
+		return nil, fmt.Errorf("decode source contribution: %w", err)
+	}
+	if contribution.RegistryKey != run.Metadata.RegistryKey ||
+		contribution.AccessProfile != run.Metadata.AccessProfile ||
+		contribution.CrawlID != run.Metadata.CrawlID {
+		return nil, fmt.Errorf("source contribution does not match prepared page")
+	}
+	return contribution.Sources, nil
+}
+
 func (run *PreparedLayoutRun) Publish() error {
 	for i := range run.moves {
 		move := &run.moves[i]

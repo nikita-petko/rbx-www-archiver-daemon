@@ -51,6 +51,9 @@ var (
 	// MaxAssetRunBytes bounds asset response bytes per page run.
 	MaxAssetRunBytes = flag.Int64("max-asset-run-bytes", 50<<20, "Maximum total asset response bytes per page run. (environment variable: MAX_ASSET_RUN_BYTES)")
 
+	// MaxCommittedMemoryBytes bounds retained asset buffers and sets a best-effort Go runtime memory limit.
+	MaxCommittedMemoryBytes = flag.Int64("max-committed-memory-bytes", 0, "Maximum retained asset-buffer bytes and best-effort Go runtime memory limit; 0 disables. (environment variable: MAX_COMMITTED_MEMORY_BYTES)")
+
 	// ArchiveLayout selects historical or stable Git-oriented filesystem paths.
 	ArchiveLayout = flag.String("archive-layout", "historical", "Archive layout: historical or git. (environment variable: ARCHIVE_LAYOUT)")
 
@@ -123,6 +126,7 @@ const FlagsUsageString string = `
 	[--download-roblox-sources[=false]]
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]
+	[--max-committed-memory-bytes[=0]]
 	[--archive-layout[=historical]]
 	[--git-commit-filter[=]]
 	[--omit-registry-key-from-paths[=false]]

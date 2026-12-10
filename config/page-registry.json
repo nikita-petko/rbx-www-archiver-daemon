@@ -305,7 +305,7 @@
       ]
     },
     {
-      "key": "group-configure",
+      "key": "configure-group",
       "url": "/communities/configure",
       "profiles": [
         "authenticated"
