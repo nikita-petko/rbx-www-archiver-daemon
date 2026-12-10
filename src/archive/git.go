@@ -225,11 +225,8 @@ func CommitBatch(ctx context.Context, root, message string, commits []BatchPageC
 	if err != nil {
 		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, err)
 	}
-	if _, err := runGit(ctx, rootPath, append([]string{"add", "--"}, relativePaths...)...); err != nil {
+	if _, err := runGit(ctx, rootPath, append([]string{"--literal-pathspecs", "add", "-A", "--"}, relativePaths...)...); err != nil {
 		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, fmt.Errorf("stage completed archive batch: %w", err))
-	}
-	if err := ensureStagedGitChanges(ctx, rootPath); err != nil {
-		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, err)
 	}
 	if _, err := runGit(ctx, rootPath, "commit", "--quiet", "-m", message); err != nil {
 		return rollbackBatchCommit(rootPath, relativePaths, previousStates, hasPreviousHead, fmt.Errorf("commit completed archive batch: %w", err))
