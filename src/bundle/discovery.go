@@ -1,11 +1,58 @@
 package bundle
 
 import (
+	"bytes"
 	"strings"
 
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/html"
 	gohtml "golang.org/x/net/html"
 )
+
+type RobloxBundleHeader struct {
+	Name  string
+	Key   string
+	Files []string
+}
+
+func ParseRobloxBundleHeader(content []byte) RobloxBundleHeader {
+	var header RobloxBundleHeader
+	seenFiles := make(map[string]struct{})
+	for _, line := range bytes.Split(content, []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if bytes.HasPrefix(line, []byte(";// bundle:")) {
+			value := strings.TrimSpace(string(bytes.TrimPrefix(line, []byte(";// bundle:"))))
+			if separator := strings.LastIndex(value, "___"); separator > 0 {
+				version := strings.TrimSuffix(value[separator+3:], "_m")
+				if len(version) > 0 && len(version) < len(value[separator+3:]) && isHexString(version) {
+					header.Name = strings.TrimSpace(value[:separator])
+					header.Key = value
+				}
+			}
+		}
+		if bytes.HasPrefix(line, []byte(";// files:")) {
+			value := strings.TrimSpace(string(bytes.TrimPrefix(line, []byte(";// files:"))))
+			for _, file := range strings.Split(value, ",") {
+				file = strings.TrimSpace(file)
+				if _, exists := seenFiles[file]; file != "" && !exists {
+					seenFiles[file] = struct{}{}
+					header.Files = append(header.Files, file)
+				}
+			}
+		}
+	}
+	return header
+}
+
+func isHexString(value string) bool {
+	for _, character := range value {
+		if (character < '0' || character > '9') &&
+			(character < 'a' || character > 'f') &&
+			(character < 'A' || character > 'F') {
+			return false
+		}
+	}
+	return true
+}
 
 type Reference struct {
 	URL       string

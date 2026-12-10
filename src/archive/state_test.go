@@ -1,6 +1,8 @@
 package archive
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -222,6 +224,89 @@ func TestPageChangeComparisonPreservesInlineScriptAndWhitespace(t *testing.T) {
 	}
 }
 
+func TestPageChangeComparisonIgnoresMachineIDButTracksServerRenderedData(t *testing.T) {
+	firstHTML := []byte(`<html><head><meta name="machine-id" content="machine-a"></head><!-- MachineID: machine-a --><body data-machine-id="machine-a"><script>window.Roblox = { MachineId: "machine-a" };</script><span class="views">1,234 visits</span></body></html>`)
+	secondHTML := []byte(`<html><head><meta name="machine-id" content="machine-b"></head><!-- MachineID: machine-b --><body data-machine-id="machine-b"><script>window.Roblox = { MachineId: "machine-b" };</script><span class="views">1,234 visits</span></body></html>`)
+	first := PageMetadata{
+		CrawlID:             "run-1",
+		RegistryKey:         "home",
+		AccessProfile:       "unauthenticated",
+		BundleCaptureStatus: "complete",
+	}
+	_, previous := ComparePage(nil, first, firstHTML)
+	second := first
+	second.CrawlID = "run-2"
+	signals, _ := ComparePage(&previous, second, secondHTML)
+	if !isFalse(signals.PageContentChanged) || !isFalse(signals.Changed) {
+		t.Fatalf("machine-ID-only change signals = %#v", signals)
+	}
+
+	second.CrawlID = "run-3"
+	updatedViewsHTML := []byte(`<html><head><meta name="machine-id" content="machine-c"></head><!-- MachineID: machine-c --><body data-machine-id="machine-c"><script>window.Roblox = { MachineId: "machine-c" };</script><span class="views">1,235 visits</span></body></html>`)
+	signals, _ = ComparePage(&previous, second, updatedViewsHTML)
+	if !isTrue(signals.PageContentChanged) || !isTrue(signals.Changed) {
+		t.Fatalf("server-rendered view-count change signals = %#v", signals)
+	}
+}
+
+func TestPageChangeComparisonIgnoresScriptAndStylesheetOrder(t *testing.T) {
+	firstHTML := []byte(`<html><head><link rel="stylesheet" href="/a.css"><link rel="stylesheet" href="/b.css"><style>.a{color:red}</style><style>.b{color:blue}</style><script src="/a.js"></script><script>window.inline = "kept";</script><script src="/b.js"></script></head></html>`)
+	reorderedHTML := []byte(`<html><head><link rel="stylesheet" href="/b.css"><link rel="stylesheet" href="/a.css"><style>.b{color:blue}</style><style>.a{color:red}</style><script src="/b.js"></script><script>window.inline = "kept";</script><script src="/a.js"></script></head></html>`)
+	first := PageMetadata{
+		CrawlID:             "run-1",
+		RegistryKey:         "home",
+		AccessProfile:       "unauthenticated",
+		BundleCaptureStatus: "complete",
+	}
+	_, previous := ComparePage(nil, first, firstHTML)
+
+	second := first
+	second.CrawlID = "run-2"
+	signals, _ := ComparePage(&previous, second, reorderedHTML)
+	if !isFalse(signals.PageContentChanged) || !isFalse(signals.Changed) {
+		t.Fatalf("script/stylesheet order change signals = %#v", signals)
+	}
+
+	changedScript := []byte(`<html><head><link rel="stylesheet" href="/b.css"><link rel="stylesheet" href="/a.css"><style>.b{color:blue}</style><style>.a{color:red}</style><script src="/b.js"></script><script>window.inline = "changed";</script><script src="/a.js"></script></head></html>`)
+	second.CrawlID = "run-3"
+	signals, _ = ComparePage(&previous, second, changedScript)
+	if !isTrue(signals.PageContentChanged) || !isTrue(signals.Changed) {
+		t.Fatalf("inline script content change signals = %#v", signals)
+	}
+
+	changedStylesheet := []byte(`<html><head><link rel="stylesheet" href="/b.css"><link rel="stylesheet" href="/a.css"><style>.b{color:green}</style><style>.a{color:red}</style><script src="/b.js"></script><script>window.inline = "kept";</script><script src="/a.js"></script></head></html>`)
+	second.CrawlID = "run-4"
+	signals, _ = ComparePage(&previous, second, changedStylesheet)
+	if !isTrue(signals.PageContentChanged) || !isTrue(signals.Changed) {
+		t.Fatalf("stylesheet content change signals = %#v", signals)
+	}
+}
+
+func TestPageChangeComparisonMarksNormalizationPolicyTransitionUnknown(t *testing.T) {
+	firstHTML := []byte(`<html><body data-machine-id="machine-a"><span>1,234 visits</span></body></html>`)
+	secondHTML := []byte(`<html><body data-machine-id="machine-b"><span>1,234 visits</span></body></html>`)
+	first := PageMetadata{
+		CrawlID:             "run-1",
+		RegistryKey:         "home",
+		AccessProfile:       "unauthenticated",
+		BundleCaptureStatus: "complete",
+	}
+	_, previous := ComparePage(nil, first, firstHTML)
+	rawDigest := sha256.Sum256(firstHTML)
+	previous.CanonicalPageSHA256 = hex.EncodeToString(rawDigest[:])
+	previous.NormalizationPolicyVersion = "raw-v1"
+
+	second := first
+	second.CrawlID = "run-2"
+	signals, current := ComparePage(&previous, second, secondHTML)
+	if signals.PageContentChanged != nil || signals.Changed != nil {
+		t.Fatalf("normalization-policy transition was reported as comparable: %#v", signals)
+	}
+	if current.NormalizationPolicyVersion != pageNormalizationPolicyVersion {
+		t.Fatalf("current normalization policy = %q; want %q", current.NormalizationPolicyVersion, pageNormalizationPolicyVersion)
+	}
+}
+
 func TestReadPageStateMigratesVersionTwoWithoutBundleValidators(t *testing.T) {
 	root := t.TempDir()
 	statePath := pageStatePath(root, "home", "unauthenticated")
@@ -248,7 +333,7 @@ func TestReadPageStateMigratesVersionTwoWithoutBundleValidators(t *testing.T) {
 		t.Fatal(err)
 	}
 	if state.SchemaVersion != pageStateSchemaVersion || state.AssetSetSHA256 != "asset-digest" ||
-		len(state.BundleValidators) != 0 {
+		state.NormalizationPolicyVersion != "raw-v1" || len(state.BundleValidators) != 0 {
 		t.Fatalf("migrated page state = %#v", state)
 	}
 }

@@ -266,6 +266,10 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 	if assetConcurrency == 0 {
 		assetConcurrency = 4
 	}
+	robloxSources := "disabled"
+	if options.DownloadRobloxSources {
+		robloxSources = "enabled"
+	}
 	shared.mu.Lock()
 	fetches, readBytes, hits, joined := shared.fetches, shared.readBytes, shared.cacheHits, shared.joined
 	shared.mu.Unlock()
@@ -273,6 +277,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		"  Result:       %s | layout: %s | sources: %s\n"+
 		"  Started:      %s | elapsed: %s\n"+
 		"  Concurrency:  %d pages | %d assets per page\n"+
+		"  Roblox sources: %s\n"+
 		"\n"+
 		"  Pages:        %d selected | %d started | %d succeeded | %d failed | %d canceled | %d not started\n"+
 		"  Profiles:     %d authenticated | %d unauthenticated (selected)\n"+
@@ -295,7 +300,7 @@ func logRunSummary(started time.Time, pages []registry.Page, stats []pageRunStat
 		"\n"+
 		"  Git:          %d commits | %d unchanged skipped | %d sync attempts | %d sync failures | %d sync status write failures\n"+
 		"  Errors:       %d finalization failures | %d failure record write failures",
-		result, mode, sourceMode, started.UTC().Format(time.RFC3339), time.Since(started).Round(time.Millisecond), maxConcurrency, assetConcurrency,
+		result, mode, sourceMode, started.UTC().Format(time.RFC3339), time.Since(started).Round(time.Millisecond), maxConcurrency, assetConcurrency, robloxSources,
 		len(pages), startedCount, succeeded, failed, canceled, len(pages)-startedCount, auth, unauth,
 		responses, http2xx, http3xx, http4xx, http5xx, httpOther, control, variant, observed, misc,
 		snapshots, incomplete, initial, changed, unchanged, unknown,

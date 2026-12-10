@@ -36,6 +36,9 @@ var (
 	// BatchMode fetches all selected pages before batch-resolving recursive bundle dependencies.
 	BatchMode = flag.Bool("batch-mode", false, "Fetch all selected pages, then resolve and fetch bundle dependencies in batches; uses more memory. (environment variable: BATCH_MODE)")
 
+	// DownloadRobloxSources downloads source files listed in Roblox bundles.
+	DownloadRobloxSources = flag.Bool("download-roblox-sources", false, "Download source files listed in Roblox bundles from www.roblox.com. This increases requests and may trigger rate limits. (environment variable: DOWNLOAD_ROBLOX_SOURCES)")
+
 	// MaxAssetsPerRun bounds unique asset requests and recursive discovery.
 	MaxAssetsPerRun = flag.Int("max-assets-per-run", 100, "Maximum asset requests and discovered assets per page run. (environment variable: MAX_ASSETS_PER_RUN)")
 
@@ -117,6 +120,7 @@ const FlagsUsageString string = `
 	[--page-keys[=]] [--access-profiles[=]] [--max-concurrency[=1]] [--archive-root[=archive]] [--git-integration-enabled[=false]]
 	[--max-asset-concurrency[=4]]
 	[--batch-mode[=false]]
+	[--download-roblox-sources[=false]]
 	[--max-assets-per-run[=100]] [--max-bundle-references-per-page[=100]]
 	[--max-asset-response-bytes[=10485760]] [--max-asset-run-bytes[=52428800]]
 	[--archive-layout[=historical]]

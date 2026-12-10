@@ -1078,14 +1078,13 @@ func TestGitSkipsUnchangedRunsAndCommitsRealChanges(t *testing.T) {
 			gitTestOutput(t, root, "commit", "--quiet", "-m", "Change recovered source path")
 			changedTreeHead := head()
 			run()
-			repairedHead := head()
-			if repairedHead == changedTreeHead {
-				t.Fatal("changed recovered source tree did not create a commit")
+			if head() != changedTreeHead {
+				t.Fatal("unchanged page modified the archive after a recovered-source edit")
 			}
 			options.SourceLayout = archive.SourceLayoutSourcesOnly
 			run()
 			layoutHead := head()
-			if layoutHead == repairedHead {
+			if layoutHead == changedTreeHead {
 				t.Fatal("source layout change did not create a commit")
 			}
 			run()
@@ -1116,12 +1115,31 @@ func TestGitSkipsUnchangedRunsAndCommitsRealChanges(t *testing.T) {
 			if head() != legacyHead {
 				t.Fatal("unchanged legacy source layout created a commit")
 			}
-			for _, next := range []int32{2, 3, 4} {
+			legacyState["source_layout"], err = json.Marshal(archive.SourceLayoutSourcesOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err = json.Marshal(legacyState)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(statePath, data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			for _, next := range []int32{2, 3} {
+				previous := head()
+				phase.Store(next)
+				run()
+				if head() != previous {
+					t.Fatalf("asset-only change at phase %d should be skipped with unchanged page HTML", next)
+				}
+			}
+			for _, next := range []int32{4} {
 				previous := head()
 				phase.Store(next)
 				run()
 				if head() == previous {
-					t.Fatalf("raw content change at phase %d did not create a commit", next)
+					t.Fatalf("page content change at phase %d did not create a commit", next)
 				}
 				previous = head()
 				run()
@@ -1367,7 +1385,7 @@ func TestRunPageSkipsConfiguredSourceMapHost(t *testing.T) {
 	}
 }
 
-func TestGitLayoutReusesConditionalBundle(t *testing.T) {
+func TestGitLayoutSkipsBundleWhenPageIsUnchanged(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
@@ -1393,7 +1411,7 @@ func TestGitLayoutReusesConditionalBundle(t *testing.T) {
 		}
 	}
 	state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
-	if err != nil || state == nil || len(state.BundleValidators) != 1 || requests.Load() != 2 {
+	if err != nil || state == nil || len(state.BundleValidators) != 1 || requests.Load() != 1 {
 		t.Fatalf("conditional state=%#v requests=%d error=%v", state, requests.Load(), err)
 	}
 	content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(state.BundleValidators[0].ArchivePath)))
@@ -1409,14 +1427,21 @@ func TestRunPagesBuildsBatchSourcesOnlyTreeOnce(t *testing.T) {
 	t.Setenv("GIT_COMMITTER_EMAIL", "archive-test@example.invalid")
 	var version atomic.Int32
 	version.Store(1)
+	var bundleRequestsA, bundleRequestsB atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/a", "/b":
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="Shared"><script src="%s.js"></script></head></html>`, r.URL.Path)
+			pageVersion := 1
+			if r.URL.Path == "/a" {
+				pageVersion = int(version.Load())
+			}
+			_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="Shared"><script src="%s.js"></script></head><body data-version="%d"></body></html>`, r.URL.Path, pageVersion)
 		case "/a.js":
+			bundleRequestsA.Add(1)
 			_, _ = w.Write([]byte("//# sourceMappingURL=/a.map"))
 		case "/b.js":
+			bundleRequestsB.Add(1)
 			_, _ = w.Write([]byte("//# sourceMappingURL=/b.map"))
 		case "/a.map":
 			if version.Load() == 1 {
@@ -1455,9 +1480,17 @@ func TestRunPagesBuildsBatchSourcesOnlyTreeOnce(t *testing.T) {
 	if err := RunPagesWithOptions(context.Background(), site, pages, root, options, 2); err != nil {
 		t.Fatal(err)
 	}
+	if bundleRequestsA.Load() != 1 || bundleRequestsB.Load() != 1 {
+		t.Fatalf("initial batch bundle requests: a=%d b=%d; want one each",
+			bundleRequestsA.Load(), bundleRequestsB.Load())
+	}
 	version.Store(2)
 	if err := RunPagesWithOptions(context.Background(), site, pages, root, options, 2); err != nil {
 		t.Fatal(err)
+	}
+	if bundleRequestsA.Load() != 2 || bundleRequestsB.Load() != 1 {
+		t.Fatalf("batch bundle requests after unchanged page: a=%d b=%d; want a=2 b=1",
+			bundleRequestsA.Load(), bundleRequestsB.Load())
 	}
 	if commits := strings.TrimSpace(string(gitTestOutput(t, root, "rev-list", "--count", "HEAD"))); commits != "2" {
 		t.Fatalf("batch commit count = %q; want one commit per batch", commits)
@@ -1502,12 +1535,18 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 		t.Run(string(test.mode)+"/"+string(test.sourceMode), func(t *testing.T) {
 			mode := test.mode
 			var version atomic.Int32
+			var pageVersion atomic.Int32
 			version.Store(1)
+			pageVersion.Store(1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/a", "/b":
 					w.Header().Set("Content-Type", "text/html")
-					_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="Shared"><script src="%s.js"></script></head></html>`, r.URL.Path)
+					responseVersion := int(pageVersion.Load())
+					if r.URL.Path == "/b" {
+						responseVersion = 1
+					}
+					_, _ = fmt.Fprintf(w, `<html><head><meta name="page-meta" data-internal-page-name="Shared"><script src="%s.js"></script></head><body data-version="%d"></body></html>`, r.URL.Path, responseVersion)
 				case "/a.js", "/b.js":
 					_, _ = fmt.Fprintf(w, "//# sourceMappingURL=%s.map", r.URL.Path)
 				case "/a.js.map":
@@ -1549,6 +1588,7 @@ func TestCombinedSourcesAcrossPageUpdates(t *testing.T) {
 				t.Fatal(err)
 			}
 			version.Store(2)
+			pageVersion.Store(2)
 			options.SourceLayout = test.sourceMode
 			if err := RunPageWithOptions(context.Background(), site, pages[0], root, options); err != nil {
 				t.Fatal(err)
@@ -1936,8 +1976,8 @@ func TestRunPagesSharesAssetsWithinSecurityBoundaries(t *testing.T) {
 		if err := RunPagesWithOptions(context.Background(), site, pages, root, RunOptions{}, 4); err != nil {
 			t.Fatal(err)
 		}
-		if bundleRequests.Load() != 3*batch || mapRequests.Load() != 3*batch {
-			t.Fatalf("batch %d: bundle requests=%d map requests=%d; want %d each", batch, bundleRequests.Load(), mapRequests.Load(), 3*batch)
+		if bundleRequests.Load() != 3 || mapRequests.Load() != 3 {
+			t.Fatalf("batch %d: bundle requests=%d map requests=%d; want 3 each", batch, bundleRequests.Load(), mapRequests.Load())
 		}
 		for _, page := range pages {
 			state, err := archive.ReadPageState(root, page.Key, page.AccessProfile)
@@ -2264,7 +2304,9 @@ func TestRunPageCapturesCSSImportsAndSourceMaps(t *testing.T) {
 
 	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
 	archiveRoot := t.TempDir()
-	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+	if err := RunPageWithOptions(context.Background(), site, page, archiveRoot, RunOptions{
+		DownloadRobloxSources: true,
+	}); err != nil {
 		t.Fatalf("RunPage() error = %v", err)
 	}
 
@@ -2295,6 +2337,135 @@ func TestRunPageCapturesCSSImportsAndSourceMaps(t *testing.T) {
 	defer requestMu.Unlock()
 	if requests["/site.css"] != 1 || requests["/nested.css"] != 1 || requests["/site.css.map"] != 1 {
 		t.Fatalf("CSS requests = %#v; want one fetch per stylesheet and source map", requests)
+	}
+}
+
+func TestRunPageDownloadsRobloxBundleSources(t *testing.T) {
+	requests := make(map[string]int)
+	var requestMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestMu.Lock()
+		requests[r.URL.Path]++
+		requestMu.Unlock()
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script src="/bundle.js" data-bundlename="MarkupName"></script></head></html>`))
+		case "/bundle.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`;// bundle: pageEnd___6794ac29c438811f1d8dcb8b52bffe01_m
+;// files: ~/Generated/js/translations.js, /root.js, utilities/dialog.js, missing.js, ~/Generated/js/translations.js
+var Roblox = Roblox || {};
+`))
+		case "/Generated/js/translations.js":
+			_, _ = w.Write([]byte("window.translation = true;"))
+		case "/root.js":
+			_, _ = w.Write([]byte("window.rootSource = true;"))
+		case "/js/utilities/dialog.js":
+			_, _ = w.Write([]byte("window.dialog = true;"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPageWithOptions(context.Background(), site, page, archiveRoot, RunOptions{
+		DownloadRobloxSources: true,
+	}); err != nil {
+		t.Fatalf("RunPage() error = %v", err)
+	}
+
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if len(metadata.Bundles) != 1 || metadata.Bundles[0].BundleName != "pageEnd" ||
+		metadata.Bundles[0].BundleKey != "pageEnd___6794ac29c438811f1d8dcb8b52bffe01_m" ||
+		!strings.HasPrefix(metadata.Bundles[0].ArchivePath, filepath.Join("bundles", metadata.Bundles[0].BundleKey)) {
+		t.Fatalf("bundle archive key = %#v; want detected source identifier", metadata.Bundles)
+	}
+	if metadata.SourceTreeStatus != "complete" {
+		t.Fatalf("source tree status = %q; want complete", metadata.SourceTreeStatus)
+	}
+	sourceTree := filepath.Join(archiveRoot, filepath.FromSlash(metadata.SourceTreePath), "files")
+	for sourcePath, want := range map[string]string{
+		"Generated/js/translations.js": "window.translation = true;",
+		"root.js":                      "window.rootSource = true;",
+		"js/utilities/dialog.js":       "window.dialog = true;",
+	} {
+		content, err := os.ReadFile(filepath.Join(sourceTree, filepath.FromSlash(sourcePath)))
+		if err != nil || string(content) != want {
+			t.Errorf("source %q = %q, %v; want %q", sourcePath, content, err, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(sourceTree, "js", "missing.js")); !os.IsNotExist(err) {
+		t.Errorf("404 source should be skipped; stat error = %v", err)
+	}
+
+	requestMu.Lock()
+	defer requestMu.Unlock()
+	for sourceURL, count := range map[string]int{
+		"/Generated/js/translations.js": 1,
+		"/root.js":                      1,
+		"/js/utilities/dialog.js":       1,
+		"/js/missing.js":                1,
+	} {
+		if requests[sourceURL] != count {
+			t.Errorf("request count for %q = %d; want %d", sourceURL, requests[sourceURL], count)
+		}
+	}
+}
+
+func TestRunPageDoesNotDownloadRobloxSourcesByDefault(t *testing.T) {
+	var sourceRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`<html><head><script src="/bundle.js"></script></head></html>`))
+		case "/bundle.js":
+			_, _ = w.Write([]byte(`;// bundle: pageEnd___6794ac29c438811f1d8dcb8b52bffe01_m
+;// files: source.js
+var Roblox = Roblox || {};
+`))
+		case "/js/source.js":
+			sourceRequests.Add(1)
+			_, _ = w.Write([]byte("window.source = true;"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	site, page := testRegistry(t, server.URL, registry.Unauthenticated, "Home", false)
+	archiveRoot := t.TempDir()
+	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
+		t.Fatalf("RunPage() error = %v", err)
+	}
+	if got := sourceRequests.Load(); got != 0 {
+		t.Fatalf("source requests = %d; want zero by default", got)
+	}
+	_, metadata := readSnapshotMetadata(t, archiveRoot)
+	if len(metadata.Bundles) != 1 || metadata.Bundles[0].BundleName != "pageEnd" ||
+		metadata.Bundles[0].BundleKey != "pageEnd___6794ac29c438811f1d8dcb8b52bffe01_m" {
+		t.Fatalf("bundle name without source downloads = %#v; want detected name pageEnd", metadata.Bundles)
+	}
+}
+
+func TestRobloxSourceFileReferenceRejectsUnsafePaths(t *testing.T) {
+	pageURL, err := url.Parse("https://www.roblox.com/request-error")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rawPath := range []string{
+		"../../outside.js",
+		"~/../../outside.js",
+		"/../outside.js",
+		"//other.example/source.js",
+		"source.js?query=1",
+		`source\windows.js`,
+	} {
+		if _, _, err := robloxSourceFileReference(pageURL, rawPath); err == nil {
+			t.Errorf("robloxSourceFileReference(%q) error = nil; want unsafe path rejected", rawPath)
+		}
 	}
 }
 
@@ -2742,11 +2913,13 @@ func TestRunPageBoundsRecursiveBundleDepth(t *testing.T) {
 
 func TestRunPageUsesBundleValidatorAndArchives304BodyFromPriorObservation(t *testing.T) {
 	requestCount := 0
+	var pageVersion atomic.Int32
+	pageVersion.Store(1)
 	var requestMu sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = w.Write([]byte(`<html><head><script src="/app.js"></script></head></html>`))
+			_, _ = fmt.Fprintf(w, `<html><head><script src="/app.js"></script></head><body>%d</body></html>`, pageVersion.Load())
 			return
 		}
 		requestMu.Lock()
@@ -2783,6 +2956,7 @@ func TestRunPageUsesBundleValidatorAndArchives304BodyFromPriorObservation(t *tes
 		t.Fatalf("persisted bundle validator = %#v", firstState.BundleValidators[0])
 	}
 
+	pageVersion.Store(2)
 	if err := RunPage(context.Background(), site, page, archiveRoot); err != nil {
 		t.Fatal(err)
 	}
@@ -2812,8 +2986,9 @@ func TestRunPageUsesBundleValidatorAndArchives304BodyFromPriorObservation(t *tes
 	if string(body) != "window.bundle = 'stable';" {
 		t.Fatalf("reused bundle body = %q", body)
 	}
-	if !isFalseChange(metadata.ChangeSignals.AssetSetChanged) || !isFalseChange(metadata.ChangeSignals.Changed) {
-		t.Fatalf("unchanged 304 change signals = %#v", metadata.ChangeSignals)
+	if !isFalseChange(metadata.ChangeSignals.AssetSetChanged) || !isTrueChange(metadata.ChangeSignals.PageContentChanged) ||
+		!isTrueChange(metadata.ChangeSignals.Changed) {
+		t.Fatalf("page change with unchanged 304 bundle signals = %#v", metadata.ChangeSignals)
 	}
 	if secondState.BundleValidators[0].ArchivePath != bundleMetadata.ArchivePath {
 		t.Fatalf("page state validator points at %q; want latest observation %q", secondState.BundleValidators[0].ArchivePath, bundleMetadata.ArchivePath)
@@ -2839,10 +3014,12 @@ func TestRunPageValidatesWeakAndStrongBundleETags(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var requestCount atomic.Int32
+			var pageVersion atomic.Int32
+			pageVersion.Store(1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/" {
 					w.Header().Set("Content-Type", "text/html")
-					_, _ = w.Write([]byte(`<html><head><script src="/app.js"></script></head></html>`))
+					_, _ = fmt.Fprintf(w, `<html><head><script src="/app.js"></script></head><body>%d</body></html>`, pageVersion.Load())
 					return
 				}
 				if requestCount.Add(1) == 1 {
@@ -2876,6 +3053,7 @@ func TestRunPageValidatesWeakAndStrongBundleETags(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			pageVersion.Store(2)
 			runErr := RunPage(context.Background(), site, page, root)
 			if (runErr == nil) != tt.wantSuccess {
 				t.Fatalf("second run error = %v; want success %t", runErr, tt.wantSuccess)
@@ -3069,10 +3247,11 @@ func TestRunPageKeepsMiscSnapshotWhenAssetCaptureFails(t *testing.T) {
 	}
 }
 
-func TestRunPageTracksPageAndAssetChangesSeparately(t *testing.T) {
-	pageHTML := `<html><head><script src="/app.js"></script></head><body>first</body></html>`
+func TestRunPageSkipsUnchangedPageBeforeAssetCapture(t *testing.T) {
+	pageHTML := `<html><head><script src="/app.js"></script></head><body data-machine-id="machine-a">first</body></html>`
 	scriptBody := "version one"
 	var contentMu sync.RWMutex
+	var bundleRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		contentMu.RLock()
 		currentPageHTML, currentScriptBody := pageHTML, scriptBody
@@ -3082,6 +3261,7 @@ func TestRunPageTracksPageAndAssetChangesSeparately(t *testing.T) {
 			_, _ = w.Write([]byte(currentPageHTML))
 			return
 		}
+		bundleRequests.Add(1)
 		w.Header().Set("Content-Type", "application/javascript")
 		_, _ = w.Write([]byte(currentScriptBody))
 	}))
@@ -3111,26 +3291,27 @@ func TestRunPageTracksPageAndAssetChangesSeparately(t *testing.T) {
 	time.Sleep(time.Millisecond)
 	contentMu.Lock()
 	scriptBody = "version two"
+	pageHTML = strings.Replace(pageHTML, "machine-a", "machine-b", 1)
 	contentMu.Unlock()
 	second := run()
-	if !second.ChangeSignals.BaselineAvailable ||
-		!isFalseChange(second.ChangeSignals.PageContentChanged) ||
-		!isFalseChange(second.ChangeSignals.IdentityChanged) ||
-		!isTrueChange(second.ChangeSignals.AssetSetChanged) ||
-		!isTrueChange(second.ChangeSignals.Changed) {
-		t.Fatalf("asset-only change signals = %#v", second.ChangeSignals)
+	if second.CrawlID != first.CrawlID || bundleRequests.Load() != 1 {
+		t.Fatalf("unchanged page updated its snapshot or fetched bundles: crawl %q -> %q, bundle requests %d",
+			first.CrawlID, second.CrawlID, bundleRequests.Load())
 	}
 
 	time.Sleep(time.Millisecond)
 	contentMu.Lock()
-	pageHTML = `<html><head><script src="/app.js"></script></head><body>second</body></html>`
+	pageHTML = `<html><head><script src="/app.js"></script></head><body data-machine-id="machine-b">second</body></html>`
 	contentMu.Unlock()
 	third := run()
 	if !isTrueChange(third.ChangeSignals.PageContentChanged) ||
 		!isFalseChange(third.ChangeSignals.IdentityChanged) ||
-		!isFalseChange(third.ChangeSignals.AssetSetChanged) ||
+		!isTrueChange(third.ChangeSignals.AssetSetChanged) ||
 		!isTrueChange(third.ChangeSignals.Changed) {
 		t.Fatalf("page-only change signals = %#v", third.ChangeSignals)
+	}
+	if bundleRequests.Load() != 2 {
+		t.Fatalf("bundle requests after real page change = %d; want 2", bundleRequests.Load())
 	}
 }
 

@@ -7,6 +7,28 @@ import (
 	"github.vmminfra.dev/mfdlabs/rbx-www-archiver-daemon/html"
 )
 
+func TestParseRobloxBundleHeader(t *testing.T) {
+	got := ParseRobloxBundleHeader([]byte(`;// bundle: pageEnd___6794ac29c438811f1d8dcb8b52bffe01_m
+;// files: ~/Generated/js/one.js, /root.js, utilities/dialog.js, ~/Generated/js/one.js
+var Roblox = Roblox || {};
+`))
+	if got.Name != "pageEnd" {
+		t.Fatalf("bundle name = %q; want pageEnd", got.Name)
+	}
+	if got.Key != "pageEnd___6794ac29c438811f1d8dcb8b52bffe01_m" {
+		t.Fatalf("bundle key = %q", got.Key)
+	}
+	if strings.Join(got.Files, ",") != "~/Generated/js/one.js,/root.js,utilities/dialog.js" {
+		t.Fatalf("bundle files = %#v", got.Files)
+	}
+
+	got = ParseRobloxBundleHeader([]byte(`;// bundle: malformed___not-a-hash_m
+;// files: valid.js`))
+	if got.Name != "" || strings.Join(got.Files, ",") != "valid.js" {
+		t.Fatalf("malformed bundle header = %#v", got)
+	}
+}
+
 func TestDiscoverBundleReferencesAndMetadata(t *testing.T) {
 	document, err := html.Parse([]byte(`
 		<html><head>

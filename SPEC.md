@@ -86,13 +86,14 @@ Preserve the raw HTML exactly as fetched. For change detection, compute a separa
 The policy should:
 
 - Ignore only known crawl-volatile values, such as the embedded machine ID and its corresponding machine-ID metadata, when they are confirmed to vary without representing a page update.
+- Ignore the ordering of script and stylesheet elements while retaining their exact elements and contents in the digest.
 - Preserve all other HTML and inline script content by default.
 - Record the normalization policy version alongside the digest.
 - Never use the normalized representation in place of the raw archived HTML.
 
 This separates machine-specific crawl noise from meaningful changes while keeping the evidence needed to revisit or improve the policy. If the crawler cannot confidently normalize a changing value, prefer reporting a page change over suppressing one.
 
-A page is changed if its canonical digest changes, its observed internal page identity changes, or a relevant discovered asset set changes. Keep these signals separate in the metadata so a page-content update can be distinguished from an experiment or bundle-only update.
+When the canonical digest and observed page identity match the previous successful crawl under the same archive layout settings, skip the page before asset capture. Do not fetch bundles, write a snapshot or metadata, or advance page state. This intentionally does not detect changed bytes behind unchanged asset references during that crawl. Otherwise, compare the refreshed relevant asset set as a separate signal so page-content, identity, and asset-only updates remain distinguishable.
 
 ## 5. Bundle discovery and source maps
 
@@ -319,13 +320,14 @@ Preserve the raw HTML exactly as fetched. For change detection, compute a separa
 The policy should:
 
 - Ignore only known crawl-volatile values, such as the embedded machine ID and its corresponding machine-ID metadata, when they are confirmed to vary without representing a page update.
+- Ignore the ordering of script and stylesheet elements while retaining their exact elements and contents in the digest.
 - Preserve all other HTML and inline script content by default.
 - Record the normalization policy version alongside the digest.
 - Never use the normalized representation in place of the raw archived HTML.
 
 This separates machine-specific crawl noise from meaningful changes while keeping the evidence needed to revisit or improve the policy. If the crawler cannot confidently normalize a changing value, prefer reporting a page change over suppressing one.
 
-A page is changed if its canonical digest changes, its observed internal page identity changes, or a relevant discovered asset set changes. Keep these signals separate in the metadata so a page-content update can be distinguished from an experiment or bundle-only update.
+When the canonical digest and observed page identity match the previous successful crawl under the same archive layout settings, skip the page before asset capture. Do not fetch bundles, write a snapshot or metadata, or advance page state. This intentionally does not detect changed bytes behind unchanged asset references during that crawl. Otherwise, compare the refreshed relevant asset set as a separate signal so page-content, identity, and asset-only updates remain distinguishable.
 
 ## 5. Bundle discovery and source maps
 

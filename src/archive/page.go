@@ -1,19 +1,37 @@
 package archive
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
 
 const pageMetadataSchemaVersion = 5
-const pageNormalizationPolicyVersion = "raw-v1"
+const pageNormalizationPolicyVersion = "machine-id-v3"
+
+var (
+	machineIDDoubleQuotedField = regexp.MustCompile(`(?i)((?:["']?(?:data[-_])?machine[-_]?id["']?)\s*[:=]\s*")([^"\\]*(?:\\.[^"\\]*)*)(")`)
+	machineIDSingleQuotedField = regexp.MustCompile(`(?i)((?:["']?(?:data[-_])?machine[-_]?id["']?)\s*[:=]\s*')([^'\\]*(?:\\.[^'\\]*)*)(')`)
+	machineIDComment           = regexp.MustCompile(`(?i)(<!--\s*machine[-_]?id\s*:\s*)[^\s]+(\s*-->)`)
+	metaTagPattern             = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
+	scriptElementPattern       = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script\s*>`)
+	linkElementPattern         = regexp.MustCompile(`(?is)<link\b[^>]*>`)
+	styleElementPattern        = regexp.MustCompile(`(?is)<style\b[^>]*>.*?</style\s*>`)
+	htmlAttributePattern       = regexp.MustCompile(`(?i)(?:^|[\s<])([a-z_:][a-z0-9_:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	machineIDMetaNamePattern   = regexp.MustCompile(`(?i)\b(?:name|property)\s*=\s*(?:"machine[-_]?id"|'machine[-_]?id')`)
+	metaContentDoubleQuoted    = regexp.MustCompile(`(?i)(\bcontent\s*=\s*")[^"]*(")`)
+	metaContentSingleQuoted    = regexp.MustCompile(`(?i)(\bcontent\s*=\s*')[^']*(')`)
+)
 
 const (
 	IdentityControl  = "control"
@@ -219,10 +237,115 @@ func WritePage(root string, metadata PageMetadata, rawHTML []byte, assets ...Mis
 }
 
 func canonicalPageDigest(rawHTML []byte) string {
-	// No volatile field is confirmed safe to ignore, so raw-v1 preserves every byte.
 	canonicalHTML := append([]byte(nil), rawHTML...)
+	canonicalHTML = machineIDDoubleQuotedField.ReplaceAll(canonicalHTML, []byte(`${1}<volatile-machine-id>${3}`))
+	canonicalHTML = machineIDSingleQuotedField.ReplaceAll(canonicalHTML, []byte(`${1}<volatile-machine-id>${3}`))
+	canonicalHTML = machineIDComment.ReplaceAll(canonicalHTML, []byte(`${1}<volatile-machine-id>${2}`))
+	canonicalHTML = metaTagPattern.ReplaceAllFunc(canonicalHTML, func(tag []byte) []byte {
+		if !machineIDMetaNamePattern.Match(tag) {
+			return tag
+		}
+		tag = metaContentDoubleQuoted.ReplaceAll(tag, []byte(`${1}<volatile-machine-id>${2}`))
+		return metaContentSingleQuoted.ReplaceAll(tag, []byte(`${1}<volatile-machine-id>${2}`))
+	})
+	var scriptElements, cssElements [][]byte
+	canonicalHTML, scriptElements = normalizeResourceElements(
+		canonicalHTML, scriptElementPattern, func([]byte) byte { return 's' },
+	)
+	canonicalHTML, cssElements = normalizeResourceElements(
+		canonicalHTML, linkElementPattern, linkResourceKind,
+	)
+	var inlineStyles [][]byte
+	canonicalHTML, inlineStyles = normalizeResourceElements(
+		canonicalHTML, styleElementPattern, func([]byte) byte { return 'c' },
+	)
+	cssElements = append(cssElements, inlineStyles...)
+	var pageLength [8]byte
+	binary.BigEndian.PutUint64(pageLength[:], uint64(len(canonicalHTML)))
+	canonicalHTML = append(pageLength[:], canonicalHTML...)
+	canonicalHTML = appendResourceSet(canonicalHTML, 's', scriptElements)
+	canonicalHTML = appendResourceSet(canonicalHTML, 'c', cssElements)
 	digest := sha256.Sum256(canonicalHTML)
 	return hex.EncodeToString(digest[:])
+}
+
+func normalizeResourceElements(rawHTML []byte, pattern *regexp.Regexp, classify func([]byte) byte) ([]byte, [][]byte) {
+	matches := pattern.FindAllIndex(rawHTML, -1)
+	if len(matches) == 0 {
+		return rawHTML, nil
+	}
+	var normalized []byte
+	elements := make([][]byte, 0, len(matches))
+	last := 0
+	for _, match := range matches {
+		element := rawHTML[match[0]:match[1]]
+		kind := classify(element)
+		if kind == 0 {
+			continue
+		}
+		normalized = append(normalized, rawHTML[last:match[0]]...)
+		normalized = append(normalized, 0, kind, 0)
+		elements = append(elements, append([]byte(nil), element...))
+		last = match[1]
+	}
+	if len(elements) == 0 {
+		return rawHTML, nil
+	}
+	normalized = append(normalized, rawHTML[last:]...)
+	return normalized, elements
+}
+
+func linkResourceKind(tag []byte) byte {
+	attributes := make(map[string]string)
+	for _, match := range htmlAttributePattern.FindAllSubmatch(tag, -1) {
+		value := match[2]
+		if value == nil {
+			value = match[3]
+		}
+		if value == nil {
+			value = match[4]
+		}
+		attributes[strings.ToLower(string(match[1]))] = string(value)
+	}
+	rel := strings.Fields(strings.ToLower(attributes["rel"]))
+	as := strings.ToLower(attributes["as"])
+	if containsString(rel, "stylesheet") ||
+		(containsString(rel, "preload") && as == "style") {
+		return 'c'
+	}
+	if containsString(rel, "modulepreload") ||
+		(containsString(rel, "preload") && as == "script") {
+		return 's'
+	}
+	return 0
+}
+
+func containsString(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
+		}
+	}
+	return false
+}
+
+func appendResourceSet(canonicalHTML []byte, kind byte, elements [][]byte) []byte {
+	if len(elements) == 0 {
+		return canonicalHTML
+	}
+	sort.Slice(elements, func(left, right int) bool {
+		return bytes.Compare(elements[left], elements[right]) < 0
+	})
+	canonicalHTML = append(canonicalHTML, 0, kind)
+	var length [8]byte
+	binary.BigEndian.PutUint64(length[:], uint64(len(elements)))
+	canonicalHTML = append(canonicalHTML, length[:]...)
+	for _, element := range elements {
+		binary.BigEndian.PutUint64(length[:], uint64(len(element)))
+		canonicalHTML = append(canonicalHTML, length[:]...)
+		canonicalHTML = append(canonicalHTML, element...)
+	}
+	return canonicalHTML
 }
 
 func safeSegment(value string) string {

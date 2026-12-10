@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const pageStateSchemaVersion = 3
+const pageStateSchemaVersion = 4
 
 type PageChangeSignals struct {
 	BaselineAvailable  bool   `json:"baseline_available"`
@@ -26,20 +26,21 @@ type PageChangeSignals struct {
 }
 
 type PageState struct {
-	SchemaVersion            int                    `json:"schema_version"`
-	RegistryKey              string                 `json:"registry_key"`
-	AccessProfile            string                 `json:"access_profile"`
-	LastSuccessfulCrawlID    string                 `json:"last_successful_crawl_id"`
-	LastSuccessfulAt         time.Time              `json:"last_successful_at"`
-	CanonicalPageSHA256      string                 `json:"canonical_page_sha256"`
-	IdentityClassification   string                 `json:"identity_classification"`
-	ObservedInternalPageName string                 `json:"observed_internal_page_name,omitempty"`
-	AssetSetSHA256           string                 `json:"asset_set_sha256,omitempty"`
-	AssetSetCrawlID          string                 `json:"asset_set_crawl_id,omitempty"`
-	BundleValidators         []BundleValidatorState `json:"bundle_validators,omitempty"`
-	LayoutMode               LayoutMode             `json:"layout_mode,omitempty"`
-	OmitRegistryKeyFromPaths bool                   `json:"omit_registry_key_from_paths,omitempty"`
-	SourceLayout             SourceLayoutMode       `json:"source_layout,omitempty"`
+	SchemaVersion              int                    `json:"schema_version"`
+	RegistryKey                string                 `json:"registry_key"`
+	AccessProfile              string                 `json:"access_profile"`
+	LastSuccessfulCrawlID      string                 `json:"last_successful_crawl_id"`
+	LastSuccessfulAt           time.Time              `json:"last_successful_at"`
+	CanonicalPageSHA256        string                 `json:"canonical_page_sha256"`
+	NormalizationPolicyVersion string                 `json:"normalization_policy_version,omitempty"`
+	IdentityClassification     string                 `json:"identity_classification"`
+	ObservedInternalPageName   string                 `json:"observed_internal_page_name,omitempty"`
+	AssetSetSHA256             string                 `json:"asset_set_sha256,omitempty"`
+	AssetSetCrawlID            string                 `json:"asset_set_crawl_id,omitempty"`
+	BundleValidators           []BundleValidatorState `json:"bundle_validators,omitempty"`
+	LayoutMode                 LayoutMode             `json:"layout_mode,omitempty"`
+	OmitRegistryKeyFromPaths   bool                   `json:"omit_registry_key_from_paths,omitempty"`
+	SourceLayout               SourceLayoutMode       `json:"source_layout,omitempty"`
 }
 
 type BundleValidatorState struct {
@@ -84,12 +85,14 @@ func ReadPageState(root, registryKey, accessProfile string) (*PageState, error) 
 		state.AssetSetSHA256 = ""
 		state.AssetSetCrawlID = ""
 		state.BundleValidators = nil
-		state.SchemaVersion = pageStateSchemaVersion
 	} else if state.SchemaVersion == 2 {
 		state.BundleValidators = nil
-		state.SchemaVersion = pageStateSchemaVersion
-	} else if state.SchemaVersion != pageStateSchemaVersion {
+	} else if state.SchemaVersion != 3 && state.SchemaVersion != pageStateSchemaVersion {
 		return nil, fmt.Errorf("page state at %q is invalid or incompatible", path)
+	}
+	if state.SchemaVersion != pageStateSchemaVersion {
+		state.NormalizationPolicyVersion = "raw-v1"
+		state.SchemaVersion = pageStateSchemaVersion
 	}
 	for _, validator := range state.BundleValidators {
 		if validator.URL == "" || validator.SHA256 == "" || validator.ArchivePath == "" ||
@@ -103,14 +106,15 @@ func ReadPageState(root, registryKey, accessProfile string) (*PageState, error) 
 func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (PageChangeSignals, PageState) {
 	pageDigestHex := canonicalPageDigest(rawHTML)
 	current := PageState{
-		SchemaVersion:            pageStateSchemaVersion,
-		RegistryKey:              metadata.RegistryKey,
-		AccessProfile:            metadata.AccessProfile,
-		LastSuccessfulCrawlID:    metadata.CrawlID,
-		LastSuccessfulAt:         metadata.CrawledAt,
-		CanonicalPageSHA256:      pageDigestHex,
-		IdentityClassification:   metadata.IdentityClassification,
-		ObservedInternalPageName: metadata.ObservedInternalPageName,
+		SchemaVersion:              pageStateSchemaVersion,
+		RegistryKey:                metadata.RegistryKey,
+		AccessProfile:              metadata.AccessProfile,
+		LastSuccessfulCrawlID:      metadata.CrawlID,
+		LastSuccessfulAt:           metadata.CrawledAt,
+		CanonicalPageSHA256:        pageDigestHex,
+		NormalizationPolicyVersion: pageNormalizationPolicyVersion,
+		IdentityClassification:     metadata.IdentityClassification,
+		ObservedInternalPageName:   metadata.ObservedInternalPageName,
 	}
 
 	signals := PageChangeSignals{}
@@ -118,10 +122,13 @@ func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (Pa
 		signals.BaselineAvailable = true
 		signals.PreviousCrawlID = previous.LastSuccessfulCrawlID
 
-		contentChanged := previous.CanonicalPageSHA256 != pageDigestHex
+		contentComparable := previous.NormalizationPolicyVersion == pageNormalizationPolicyVersion
+		contentChanged := contentComparable && previous.CanonicalPageSHA256 != pageDigestHex
 		identityChanged := previous.IdentityClassification != metadata.IdentityClassification ||
 			previous.ObservedInternalPageName != metadata.ObservedInternalPageName
-		signals.PageContentChanged = boolPointer(contentChanged)
+		if contentComparable {
+			signals.PageContentChanged = boolPointer(contentChanged)
+		}
 		signals.IdentityChanged = boolPointer(identityChanged)
 		knownChanged := contentChanged || identityChanged
 		assetComparisonExpected := previous.AssetSetSHA256 != "" || metadata.BundleCaptureStatus != "" ||
@@ -139,7 +146,7 @@ func ComparePage(previous *PageState, metadata PageMetadata, rawHTML []byte) (Pa
 		}
 		if knownChanged {
 			signals.Changed = boolPointer(true)
-		} else if assetComparisonAvailable {
+		} else if assetComparisonAvailable && contentComparable {
 			signals.Changed = boolPointer(false)
 		}
 

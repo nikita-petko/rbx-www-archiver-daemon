@@ -35,6 +35,7 @@ type RunOptions struct {
 	GitIntegrationEnabled    bool
 	GitCommitFilter          string
 	GitHubIntegrationEnabled bool
+	DownloadRobloxSources    bool
 	BatchMode                bool
 	GitHubConfig             archive.GitHubConfig
 	Limits                   CrawlLimits
@@ -148,11 +149,11 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 		if sharedAssets.progress != nil {
 			sharedAssets.progress.active.Add(int64(len(pages)))
 		}
-		preparedPages = prepareBatchPages(ctx, site, pages, stats, sharedAssets, limits, workerCount)
+		preparedPages = prepareBatchPages(ctx, site, pages, archiveRoot, options, stats, sharedAssets, limits, workerCount)
 		prefetchTime := prefetchBatchBundles(ctx, site, pages, preparedPages, limits, workerCount)
 		var activePages []int
 		for index, input := range preparedPages {
-			if input != nil && input.err == nil {
+			if input != nil && input.err == nil && !input.unchanged {
 				activePages = append(activePages, index)
 			}
 		}
@@ -169,7 +170,7 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 		}
 		options.batchSourcesOnly = mode == archive.LayoutGit && options.SourceLayout == archive.SourceLayoutSourcesOnly
 		if options.batchSourcesOnly {
-			captureBatchPages(ctx, site, pages, preparedPages, archiveRoot, sharedAssets, stats, workerCount, limits)
+			captureBatchPages(ctx, site, pages, preparedPages, archiveRoot, sharedAssets, stats, workerCount, limits, options.DownloadRobloxSources)
 		}
 	}
 
@@ -269,7 +270,7 @@ func RunPagesWithOptions(ctx context.Context, site *registry.Registry, pages []r
 	return errors.Join(runErrors...)
 }
 
-func captureBatchPages(ctx context.Context, site *registry.Registry, pages []registry.Page, prepared []*preparedPage, archiveRoot string, sharedAssets *sharedAssetFetches, stats []pageRunStats, concurrency int, limits CrawlLimits) {
+func captureBatchPages(ctx context.Context, site *registry.Registry, pages []registry.Page, prepared []*preparedPage, archiveRoot string, sharedAssets *sharedAssetFetches, stats []pageRunStats, concurrency int, limits CrawlLimits, downloadRobloxSources bool) {
 	jobs := make(chan int)
 	var workers sync.WaitGroup
 	workers.Add(concurrency)
@@ -277,7 +278,7 @@ func captureBatchPages(ctx context.Context, site *registry.Registry, pages []reg
 		go func() {
 			defer workers.Done()
 			for index := range jobs {
-				if prepared[index] == nil || prepared[index].err != nil {
+				if prepared[index] == nil || prepared[index].err != nil || prepared[index].unchanged {
 					continue
 				}
 				prepared[index].unlock = lockPageRun(pages[index])
@@ -285,7 +286,7 @@ func captureBatchPages(ctx context.Context, site *registry.Registry, pages []reg
 				if sharedAssets.progress != nil {
 					work = &sharedAssets.progress.pages[index]
 				}
-				if err := capturePageAssets(ctx, site, pages[index], archiveRoot, limits, sharedAssets, &stats[index], work, prepared[index]); err != nil {
+				if err := capturePageAssets(ctx, site, pages[index], archiveRoot, limits, sharedAssets, &stats[index], work, prepared[index], downloadRobloxSources); err != nil {
 					prepared[index].err = err
 				}
 			}
@@ -655,22 +656,25 @@ func validateRunOptions(options RunOptions) error {
 }
 
 type preparedPage struct {
-	requestedURL string
-	pageURL      *url.URL
-	headers      nethttp.Header
-	rawHTML      []byte
-	parsedHTML   *gohtml.Node
-	metadata     archive.PageMetadata
-	budget       *assetCaptureBudget
-	previous     *archive.PageState
-	sources      []archive.RecoveredSource
-	complete     bool
-	captured     bool
-	unlock       func()
-	err          error
+	requestedURL  string
+	pageURL       *url.URL
+	headers       nethttp.Header
+	rawHTML       []byte
+	parsedHTML    *gohtml.Node
+	metadata      archive.PageMetadata
+	budget        *assetCaptureBudget
+	previous      *archive.PageState
+	previousRead  bool
+	unchanged     bool
+	changeSignals archive.PageChangeSignals
+	sources       []archive.RecoveredSource
+	complete      bool
+	captured      bool
+	unlock        func()
+	err           error
 }
 
-func prepareBatchPages(ctx context.Context, site *registry.Registry, pages []registry.Page, stats []pageRunStats, sharedAssets *sharedAssetFetches, limits CrawlLimits, concurrency int) []*preparedPage {
+func prepareBatchPages(ctx context.Context, site *registry.Registry, pages []registry.Page, archiveRoot string, options RunOptions, stats []pageRunStats, sharedAssets *sharedAssetFetches, limits CrawlLimits, concurrency int) []*preparedPage {
 	prepared := make([]*preparedPage, len(pages))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
@@ -686,6 +690,10 @@ func prepareBatchPages(ctx context.Context, site *registry.Registry, pages []reg
 				input := readPageDocument(ctx, site, pages[index], limits, &stats[index])
 				prepared[index] = input
 				if input.err == nil {
+					if err := preparePageChangeDetection(archiveRoot, pages[index], options, input); err != nil {
+						input.err = err
+						continue
+					}
 					input.budget = newAssetCaptureBudget(limits)
 					input.budget.shared = sharedAssets
 				}
@@ -713,7 +721,7 @@ func prefetchBatchBundles(ctx context.Context, site *registry.Registry, pages []
 	seen := make([]map[string]bool, len(pages))
 	for index, input := range prepared {
 		seen[index] = make(map[string]bool)
-		if input == nil || input.err != nil {
+		if input == nil || input.err != nil || input.unchanged {
 			continue
 		}
 		for _, reference := range input.metadata.BundleReferences {
@@ -921,7 +929,7 @@ func readPageDocument(ctx context.Context, site *registry.Registry, page registr
 		FinalURL: input.pageURL.String(), ExpectedControlPageName: expectedName,
 		ObservedInternalPageName: observedName, IdentityClassification: classification,
 		IdentityMatchedExpected: identityMatched, IdentityDiagnostic: identityDiagnostic,
-		ResponseStatus: response.StatusCode, ContentType: contentType, NormalizationPolicyVersion: "raw-v1",
+		ResponseStatus: response.StatusCode, ContentType: contentType,
 		MiscAssetCaptureEnabled: page.ArchiveMiscAssets, MiscAssetCaptureStatus: "disabled",
 		BundleDiscoveryStatus: "complete", BundleDiscoveryTruncated: discoveryTruncated,
 		BundleReferences: references, BundleCaptureStatus: "pending", SourceTreeStatus: "pending",
@@ -932,15 +940,56 @@ func readPageDocument(ctx context.Context, site *registry.Registry, page registr
 	return input
 }
 
-func capturePageAssets(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, limits CrawlLimits, sharedAssets *sharedAssetFetches, stats *pageRunStats, work *pageProgress, input *preparedPage) error {
-	if input.err != nil {
-		return input.err
-	}
+func preparePageChangeDetection(archiveRoot string, page registry.Page, options RunOptions, input *preparedPage) error {
 	previous, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
 	if err != nil {
 		return fmt.Errorf("load previous page state: %w", err)
 	}
 	input.previous = previous
+	input.previousRead = true
+	if previous == nil || !archiveOptionsMatchState(previous, options) {
+		return nil
+	}
+
+	signals, _ := archive.ComparePage(previous, input.metadata, input.rawHTML)
+	if signals.PageContentChanged == nil || *signals.PageContentChanged ||
+		signals.IdentityChanged == nil || *signals.IdentityChanged {
+		return nil
+	}
+	unchanged := false
+	signals.Changed = &unchanged
+	input.changeSignals = signals
+	input.unchanged = true
+	return nil
+}
+
+func archiveOptionsMatchState(previous *archive.PageState, options RunOptions) bool {
+	mode := options.LayoutMode
+	if mode == "" {
+		mode = archive.LayoutHistorical
+	}
+	sourceLayout := options.SourceLayout
+	if sourceLayout == "" {
+		sourceLayout = archive.SourceLayoutDefault
+	}
+	return previous.LayoutMode == mode &&
+		previous.OmitRegistryKeyFromPaths == options.OmitRegistryKeyFromPaths &&
+		(previous.SourceLayout == sourceLayout ||
+			(previous.SourceLayout == "" && sourceLayout == archive.SourceLayoutDefault))
+}
+
+func capturePageAssets(ctx context.Context, site *registry.Registry, page registry.Page, archiveRoot string, limits CrawlLimits, sharedAssets *sharedAssetFetches, stats *pageRunStats, work *pageProgress, input *preparedPage, downloadRobloxSources bool) error {
+	if input.err != nil {
+		return input.err
+	}
+	if !input.previousRead {
+		previous, err := archive.ReadPageState(archiveRoot, page.Key, page.AccessProfile)
+		if err != nil {
+			return fmt.Errorf("load previous page state: %w", err)
+		}
+		input.previous = previous
+		input.previousRead = true
+	}
 	if work != nil {
 		work.stage.Store(1)
 	}
@@ -956,7 +1005,7 @@ func capturePageAssets(ctx context.Context, site *registry.Registry, page regist
 	budget.work = work
 	stopCapture := measureDuration(&stats.captureTime)
 	defer stopCapture()
-	bundles, sources, bundleCaptureTruncated := captureBundles(ctx, site, page, input.pageURL, input.headers, input.metadata.BundleReferences, budget, archiveRoot, previous)
+	bundles, sources, bundleCaptureTruncated := captureBundles(ctx, site, page, input.pageURL, input.headers, input.metadata.BundleReferences, budget, archiveRoot, input.previous, downloadRobloxSources)
 	input.metadata.Bundles = bundles
 	input.metadata.BundleCaptureTruncated = bundleCaptureTruncated || input.metadata.BundleDiscoveryTruncated
 	input.metadata.BundleCaptureStatus = bundleCaptureStatus(bundles, input.metadata.BundleCaptureTruncated)
@@ -1050,8 +1099,25 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 	if pageInput.err != nil {
 		return pageInput.err
 	}
+	if !pageInput.previousRead {
+		if err := preparePageChangeDetection(archiveRoot, page, options, pageInput); err != nil {
+			return err
+		}
+	}
+	if pageInput.unchanged {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stats.changes = &pageInput.changeSignals
+		stats.gitSkipped = options.GitIntegrationEnabled
+		glog.Infof("Page unchanged: %q (profile=%q); skipping asset capture and archive update", page.Key, page.AccessProfile)
+		if options.GitHubIntegrationEnabled {
+			syncGitHub(ctx, archiveRoot, options.GitHubConfig, page, pageInput.metadata.CrawlID, stats)
+		}
+		return nil
+	}
 	if !pageInput.captured {
-		if err := capturePageAssets(ctx, site, page, archiveRoot, limits, sharedAssets, stats, work, pageInput); err != nil {
+		if err := capturePageAssets(ctx, site, page, archiveRoot, limits, sharedAssets, stats, work, pageInput, options.DownloadRobloxSources); err != nil {
 			return err
 		}
 	}
@@ -1509,7 +1575,7 @@ type sourceMapResult struct {
 	sources  []sourcemap.Source
 }
 
-func captureBundles(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, references []archive.BundleReference, budget *assetCaptureBudget, archiveRoot string, previousState *archive.PageState) ([]archive.BundleMetadata, []archive.RecoveredSource, bool) {
+func captureBundles(ctx context.Context, site *registry.Registry, page registry.Page, pageURL *url.URL, pageHeaders nethttp.Header, references []archive.BundleReference, budget *assetCaptureBudget, archiveRoot string, previousState *archive.PageState, downloadRobloxSources bool) ([]archive.BundleMetadata, []archive.RecoveredSource, bool) {
 	bundles := make([]archive.BundleMetadata, 0, len(references))
 	queue := make([]bundleWorkItem, 0, len(references))
 	queued := make(map[string]int, len(references))
@@ -1522,6 +1588,8 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 			previousValidators[validator.URL] = validator
 		}
 	}
+	var sourceDownloads []robloxSourceDownload
+	sourceDownloadByURL := make(map[string]int)
 
 	var addReference func(bundleWorkItem)
 	addReference = func(item bundleWorkItem) {
@@ -1701,6 +1769,14 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 			budget.fetched[item.reference.URL] = resource
 			fetchStatus = "failed"
 		}
+		var robloxHeader bundle.RobloxBundleHeader
+		if resource.Status == "archived" && bundleMetadata.AssetType == "javascript" {
+			robloxHeader = bundle.ParseRobloxBundleHeader(resource.Content)
+			if robloxHeader.Name != "" {
+				bundleMetadata.BundleName = robloxHeader.Name
+				bundleMetadata.BundleKey = robloxHeader.Key
+			}
+		}
 		bundleMetadata.ResponseURL = resource.ResponseURL
 		bundleMetadata.ContentType = resource.ContentType
 		bundleMetadata.ResponseStatus = resource.ResponseCode
@@ -1717,6 +1793,23 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 		bundleIndex := len(bundles)
 		processed[item.reference.URL] = bundleIndex
 		bundles = append(bundles, bundleMetadata)
+		if downloadRobloxSources {
+			for _, rawPath := range robloxHeader.Files {
+				sourcePath, sourceURL, err := robloxSourceFileReference(pageURL, rawPath)
+				if err != nil {
+					truncated = true
+					continue
+				}
+				if index, exists := sourceDownloadByURL[sourceURL]; exists {
+					sourceDownloads[index].addBundleIndex(bundleIndex)
+					continue
+				}
+				sourceDownloadByURL[sourceURL] = len(sourceDownloads)
+				sourceDownloads = append(sourceDownloads, robloxSourceDownload{
+					path: sourcePath, url: sourceURL, bundleIndexes: []int{bundleIndex},
+				})
+			}
+		}
 		var discoveredSourceMaps []string
 		if resource.Status == "archived" {
 			referenceBaseURL := parsedURL
@@ -1964,6 +2057,13 @@ func captureBundles(ctx context.Context, site *registry.Registry, page registry.
 			bundleMetadata.SourceMapStatus = "partial"
 		}
 	}
+	if downloadRobloxSources {
+		sourceFiles, sourceFilesTruncated := captureRobloxSourceFiles(
+			ctx, site, page, pageURL, pageHeaders, budget, bundles, sourceDownloads,
+		)
+		recoveredSources = append(recoveredSources, sourceFiles...)
+		truncated = truncated || sourceFilesTruncated
+	}
 	return bundles, recoveredSources, truncated
 }
 
@@ -2031,6 +2131,9 @@ func sourceTreeStatus(bundles []archive.BundleMetadata, sources []archive.Recove
 		}
 	}
 	if !foundMap {
+		if len(sources) > 0 {
+			return "complete"
+		}
 		return "not_found"
 	}
 	if !complete {

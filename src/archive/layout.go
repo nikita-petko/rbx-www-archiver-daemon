@@ -50,7 +50,11 @@ func layoutMiscAssetsPath(mode LayoutMode, metadata PageMetadata, omitRegistryKe
 }
 
 func layoutBundlePath(mode LayoutMode, metadata PageMetadata, bundle BundleMetadata, omitRegistryKey bool) string {
-	path := filepath.Join("bundles", safeSegment(bundle.BundleName), safeSegment(metadata.AccessProfile))
+	bundleKey := bundle.BundleKey
+	if bundleKey == "" {
+		bundleKey = bundle.BundleName
+	}
+	path := filepath.Join("bundles", safeSegment(bundleKey), safeSegment(metadata.AccessProfile))
 	if !omitRegistryKey {
 		path = filepath.Join(path, safeSegment(metadata.RegistryKey))
 	}

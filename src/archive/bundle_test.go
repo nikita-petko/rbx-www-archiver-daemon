@@ -14,17 +14,24 @@ func TestLayoutBundlePathOmitsHashInGitMode(t *testing.T) {
 	metadata := PageMetadata{
 		RegistryKey: "home", AccessProfile: "unauthenticated", CrawlID: "run-1",
 	}
-	bundle := BundleMetadata{BundleName: "AppBundle", URL: "https://www.roblox.com/app.js"}
+	bundle := BundleMetadata{
+		BundleName: "AppBundle", BundleKey: "AppBundle___1234_m", URL: "https://www.roblox.com/app.js",
+	}
 	gitPath := layoutBundlePath(LayoutGit, metadata, bundle, false)
-	if gitPath != filepath.Join("bundles", "AppBundle", "unauthenticated", "home") {
+	if gitPath != filepath.Join("bundles", "AppBundle___1234_m", "unauthenticated", "home") {
 		t.Fatalf("Git bundle path = %q", gitPath)
 	}
 	omittedPath := layoutBundlePath(LayoutGit, metadata, bundle, true)
-	if omittedPath != filepath.Join("bundles", "AppBundle", "unauthenticated") {
+	if omittedPath != filepath.Join("bundles", "AppBundle___1234_m", "unauthenticated") {
 		t.Fatalf("Git bundle path without registry key = %q", omittedPath)
 	}
+	otherVariant := bundle
+	otherVariant.BundleKey = "AppBundle___5678_m"
+	if otherPath := layoutBundlePath(LayoutGit, metadata, otherVariant, true); otherPath == omittedPath {
+		t.Fatalf("different source bundle identifiers share archive path %q", otherPath)
+	}
 	historicalPath := layoutBundlePath(LayoutHistorical, metadata, bundle, false)
-	if !strings.Contains(historicalPath, "AppBundle") || filepath.Base(historicalPath) != "run-1" {
+	if !strings.Contains(historicalPath, "AppBundle___1234_m") || filepath.Base(historicalPath) != "run-1" {
 		t.Fatalf("historical bundle path = %q", historicalPath)
 	}
 	if historicalPath == gitPath {
@@ -35,7 +42,7 @@ func TestLayoutBundlePathOmitsHashInGitMode(t *testing.T) {
 	omittedHistoricalParts := strings.Split(historicalOmittedPath, string(filepath.Separator))
 	if len(historicalParts) != 6 || len(omittedHistoricalParts) != 5 ||
 		strings.Join(omittedHistoricalParts, string(filepath.Separator)) !=
-			filepath.Join("bundles", "AppBundle", "unauthenticated", historicalParts[4], "run-1") {
+			filepath.Join("bundles", "AppBundle___1234_m", "unauthenticated", historicalParts[4], "run-1") {
 		t.Fatalf("historical bundle path without registry key = %q", historicalOmittedPath)
 	}
 }

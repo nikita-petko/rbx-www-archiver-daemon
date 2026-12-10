@@ -14,6 +14,7 @@ import (
 
 type BundleMetadata struct {
 	BundleName        string              `json:"bundle_name"`
+	BundleKey         string              `json:"bundle_key,omitempty"`
 	BundleNameMissing bool                `json:"bundle_name_missing"`
 	AssetType         string              `json:"asset_type,omitempty"`
 	BundleNames       []string            `json:"declared_bundle_names,omitempty"`

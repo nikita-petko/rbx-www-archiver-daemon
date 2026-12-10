@@ -51,7 +51,7 @@ func TestWritePagePreservesRawHTMLAndMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.SchemaVersion != pageMetadataSchemaVersion || got.RawHTMLSHA256 == "" ||
-		got.CanonicalPageSHA256 != got.RawHTMLSHA256 ||
+		got.CanonicalPageSHA256 == "" ||
 		got.NormalizationPolicyVersion != pageNormalizationPolicyVersion {
 		t.Fatalf("unexpected digest/schema metadata: %#v", got)
 	}

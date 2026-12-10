@@ -69,6 +69,7 @@ func main() {
 			StartedAt:                started,
 			Progress:                 true,
 			BatchMode:                *flags.BatchMode,
+			DownloadRobloxSources:    *flags.DownloadRobloxSources,
 			GitIntegrationEnabled:    *flags.GitIntegrationEnabled,
 			GitCommitFilter:          *flags.GitCommitFilter,
 			GitHubIntegrationEnabled: *flags.GitHubIntegrationEnabled,
