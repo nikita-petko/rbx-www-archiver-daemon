@@ -277,6 +277,10 @@ func writeStagedFile(path string, content []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
+	return writeStagedFileInExistingDir(path, content)
+}
+
+func writeStagedFileInExistingDir(path string, content []byte) error {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 	if err != nil {
 		return err

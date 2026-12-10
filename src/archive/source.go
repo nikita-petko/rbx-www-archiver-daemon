@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,8 +10,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 )
 
 type RecoveredSource struct {
@@ -62,6 +65,11 @@ type recoveredSourceGroup struct {
 	archivePath   string
 }
 
+type recoveredSourceFile struct {
+	path  string
+	group *recoveredSourceGroup
+}
+
 func WriteSources(root, registryKey, accessProfile, crawlID string, sources []RecoveredSource) (string, error) {
 	if len(sources) == 0 {
 		return "", nil
@@ -84,24 +92,23 @@ func writeSourcesAtReusing(root, relativeTarget string, sources []RecoveredSourc
 	groups := make(map[string]map[string]*recoveredSourceGroup)
 	for _, source := range sources {
 		canonicalPath := canonicalSourcePath(source.Path)
-		content := []byte(source.Content)
-		digest := sha256.Sum256(content)
-		digestHex := hex.EncodeToString(digest[:])
 		if groups[canonicalPath] == nil {
 			groups[canonicalPath] = make(map[string]*recoveredSourceGroup)
 		}
-		group := groups[canonicalPath][digestHex]
+		group := groups[canonicalPath][source.Content]
 		if group == nil {
+			content := []byte(source.Content)
+			digest := sha256.Sum256(content)
 			group = &recoveredSourceGroup{
 				path:    canonicalPath,
 				content: content,
-				digest:  digestHex,
+				digest:  hex.EncodeToString(digest[:]),
 			}
 			if mode != SourceLayoutSourcesOnly {
 				group.originalPaths = make(map[string]struct{})
 				group.provenance = make(map[SourceProvenance]struct{})
 			}
-			groups[canonicalPath][digestHex] = group
+			groups[canonicalPath][source.Content] = group
 		}
 		if mode != SourceLayoutSourcesOnly {
 			group.originalPaths[source.Path] = struct{}{}
@@ -142,20 +149,21 @@ func writeSourcesAtReusing(root, relativeTarget string, sources []RecoveredSourc
 		}
 	}
 	metadata := make([]RecoveredSourceMetadata, 0)
-	type sourceFile struct {
-		path  string
-		group *recoveredSourceGroup
-	}
-	var files []sourceFile
+	var files []recoveredSourceFile
 	for _, sourcePath := range paths {
 		versions := groups[sourcePath]
-		digests := make([]string, 0, len(versions))
-		for digest := range versions {
-			digests = append(digests, digest)
+		orderedVersions := make([]*recoveredSourceGroup, 0, len(versions))
+		for _, group := range versions {
+			orderedVersions = append(orderedVersions, group)
 		}
-		sort.Strings(digests)
-		for index, digest := range digests {
-			group := versions[digest]
+		sort.Slice(orderedVersions, func(left, right int) bool {
+			if orderedVersions[left].digest != orderedVersions[right].digest {
+				return orderedVersions[left].digest < orderedVersions[right].digest
+			}
+			return bytes.Compare(orderedVersions[left].content, orderedVersions[right].content) < 0
+		})
+		for index, group := range orderedVersions {
+			digest := group.digest
 			relativePath := filepath.Join("files", filepath.FromSlash(sourcePath))
 			if mode == SourceLayoutSourcesOnly {
 				name := sourcePath
@@ -172,7 +180,7 @@ func writeSourcesAtReusing(root, relativeTarget string, sources []RecoveredSourc
 				)
 			}
 			group.archivePath = filepath.ToSlash(filepath.Join(relativeTarget, relativePath))
-			files = append(files, sourceFile{path: relativePath, group: group})
+			files = append(files, recoveredSourceFile{path: relativePath, group: group})
 			if mode != SourceLayoutSourcesOnly {
 				metadata = append(metadata, recoveredSourceMetadata(group))
 			}
@@ -212,10 +220,24 @@ func writeSourcesAtReusing(root, relativeTarget string, sources []RecoveredSourc
 		return "", false, fmt.Errorf("stage recovered-source tree: %w", err)
 	}
 	defer os.RemoveAll(staging)
+	outputDirectories := make(map[string]struct{})
 	for _, file := range files {
-		if err := writeStagedFile(filepath.Join(staging, file.path), file.group.content); err != nil {
-			return "", false, fmt.Errorf("write recovered source %q: %w", file.group.path, err)
+		for directory := filepath.Dir(file.path); directory != "."; directory = filepath.Dir(directory) {
+			outputDirectories[directory] = struct{}{}
 		}
+	}
+	orderedDirectories := make([]string, 0, len(outputDirectories))
+	for directory := range outputDirectories {
+		orderedDirectories = append(orderedDirectories, directory)
+	}
+	sort.Strings(orderedDirectories)
+	for _, directory := range orderedDirectories {
+		if err := os.MkdirAll(filepath.Join(staging, directory), 0755); err != nil {
+			return "", false, fmt.Errorf("create recovered-source directory %q: %w", directory, err)
+		}
+	}
+	if err := writeRecoveredSourceFiles(staging, files); err != nil {
+		return "", false, err
 	}
 	if mode != SourceLayoutSourcesOnly {
 		index, err := json.MarshalIndent(metadata, "", "  ")
@@ -231,6 +253,42 @@ func writeSourcesAtReusing(root, relativeTarget string, sources []RecoveredSourc
 		return "", false, fmt.Errorf("publish recovered-source tree: %w", err)
 	}
 	return target, false, nil
+}
+
+func writeRecoveredSourceFiles(staging string, files []recoveredSourceFile) error {
+	if len(files) == 0 {
+		return nil
+	}
+	type writeJob struct {
+		index int
+		file  recoveredSourceFile
+	}
+	jobs := make(chan writeJob)
+	errs := make([]error, len(files))
+	workerCount := min(4, runtime.GOMAXPROCS(0), len(files))
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer workers.Done()
+			for job := range jobs {
+				if err := writeStagedFileInExistingDir(filepath.Join(staging, job.file.path), job.file.group.content); err != nil {
+					errs[job.index] = err
+				}
+			}
+		}()
+	}
+	for index, file := range files {
+		jobs <- writeJob{index: index, file: file}
+	}
+	close(jobs)
+	workers.Wait()
+	for index, err := range errs {
+		if err != nil {
+			return fmt.Errorf("write recovered source %q: %w", files[index].group.path, err)
+		}
+	}
+	return nil
 }
 
 func sourceConflictPath(sourcePath, digest string, reserved, directories map[string]bool) string {

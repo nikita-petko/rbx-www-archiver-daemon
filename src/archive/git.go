@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -94,9 +95,8 @@ func CheckArchivePathsClean(ctx context.Context, root string, paths []string) er
 		}
 		existing = append(existing, relative)
 	}
-	const batchSize = 128
 	for len(missing) > 0 {
-		count := min(batchSize, len(missing))
+		count := gitPathBatchSize(missing)
 		args := append([]string{"--literal-pathspecs", "ls-files", "--"}, missing[:count]...)
 		tracked, err := runGit(ctx, rootPath, args...)
 		if err != nil {
@@ -108,7 +108,7 @@ func CheckArchivePathsClean(ctx context.Context, root string, paths []string) er
 		missing = missing[count:]
 	}
 	for len(existing) > 0 {
-		count := min(batchSize, len(existing))
+		count := gitPathBatchSize(existing)
 		args := append([]string{"--literal-pathspecs", "status", "--porcelain", "--untracked-files=all", "--ignored", "--"}, existing[:count]...)
 		status, err := runGit(ctx, rootPath, args...)
 		if err != nil {
@@ -120,6 +120,30 @@ func CheckArchivePathsClean(ctx context.Context, root string, paths []string) er
 		existing = existing[count:]
 	}
 	return nil
+}
+
+func gitPathBatchSize(paths []string) int {
+	maxArgumentBytes := gitPathArgumentLimit()
+	size := 0
+	for index, path := range paths {
+		pathSize := len(path) + 1
+		if index > 0 && size+pathSize > maxArgumentBytes {
+			return index
+		}
+		size += pathSize
+	}
+	return len(paths)
+}
+
+func gitPathArgumentLimit() int {
+	maxArgumentBytes := 16 * 1024
+	switch runtime.GOOS {
+	case "linux":
+		maxArgumentBytes = 1 << 20
+	case "darwin":
+		maxArgumentBytes = 64 * 1024
+	}
+	return maxArgumentBytes
 }
 
 func FilterGitCommitPaths(ctx context.Context, root string, paths []string, filterValue string) ([]string, error) {

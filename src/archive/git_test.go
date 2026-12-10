@@ -297,7 +297,7 @@ func TestCommitPageRunRollsBackStateAndIndexOnCommitFailure(t *testing.T) {
 	}
 }
 
-func TestCheckArchivePathsCleanBatchesAndProtectsChanges(t *testing.T) {
+func TestCheckArchivePathsCleanProtectsChanges(t *testing.T) {
 	for _, kind := range []string{"clean", "modified", "deleted", "untracked", "ignored"} {
 		t.Run(kind, func(t *testing.T) {
 			setTestGitIdentity(t)
@@ -361,9 +361,14 @@ func TestCheckArchivePathsCleanDetectsDeletedDirectoryInLaterBatch(t *testing.T)
 	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
-	paths := make([]string, 128)
+	missingPath := filepath.Join(root, strings.Repeat("n", 200), strings.Repeat("t", 200))
+	missingRelative, err := filepath.Rel(root, missingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := make([]string, gitPathArgumentLimit()/(len(missingRelative)+1)+1)
 	for i := range paths {
-		paths[i] = filepath.Join(root, "not-tracked")
+		paths[i] = missingPath
 	}
 	paths = append(paths, dir)
 	if err := CheckArchivePathsClean(context.Background(), root, paths); err == nil {
