@@ -118,6 +118,7 @@ integrations are independent of whether the process runs once or as a daemon.
    | --- | --- |
    | `build-debug` | Debug build for the detected host OS and architecture |
    | `build-release` | Release build with stripped symbols |
+   | `install` | Build and install the release binary to `/usr/local/bin` by default; override with `PREFIX` or `BINDIR`, and stage with `DESTDIR` |
    | `build-debug-<arch>` / `build-release-<arch>` | Build one of `x86`, `x64`, `arm`, or `arm64` |
    | `build-debug-all` / `build-release-all` | Build all supported architectures |
    | `build-docker` | Build a Docker image; CI also pushes the image |

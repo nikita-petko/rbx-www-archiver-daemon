@@ -56,7 +56,7 @@ else
 endif
 
 .DEFAULT_GOAL := all
-.PHONY: all fmt test vendor build-debug-x86 build-debug-x64 build-debug-arm build-debug-arm64
+.PHONY: all fmt test vendor install build-debug-x86 build-debug-x64 build-debug-arm build-debug-arm64
 .PHONY: build-release-x86 build-release-x64 build-release-arm build-release-arm64
 .PHONY: build-debug build-release build-debug-all build-release-all build-docker
 
@@ -68,6 +68,7 @@ all:
 	$(info  fmt                  - format Go source files.)
 	$(info  test                 - vet and run all unit tests.)
 	$(info  vendor               - update go.mod, go.sum, and vendor/.)
+	$(info  install              - build and install the release binary to $(BINDIR).)
 	$(info  build-docker         - build a docker image, IMAGE_NAME will default to $(COMPANY_NAME)/$(PROJECT_NAME) if not specified!)
 	$(info  build-debug          - build a debug build. If GOARCH or GOOS were not specified "$(GOOS)/$(GOARCH)" will be used.)
 	$(info  build-release        - build a release build that strips all symbols. If GOARCH or GOOS were not specified, "$(GOOS)/$(GOARCH)" will be used.)
@@ -101,6 +102,8 @@ define BUILD_RECIPE
 endef
 
 BUILD_OUTPUT = bin/$(BUILD_MODE)/$(GOOS)/$(ARCH_OUT)
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
 GO_SOURCE_DIRS := $(shell find src -path src/.output -prune -o -type d -print)
 GO_SOURCE_FILES := $(shell find src -path src/.output -prune -o -type f -name '*.go' -print)
 GO_BUILD_INPUTS := $(GO_SOURCE_DIRS) $(GO_SOURCE_FILES) src/go.mod src/go.sum src/vendor/modules.txt Makefile
@@ -118,6 +121,14 @@ $(foreach arch,386 amd64 arm arm64,$(eval $(call BUILD_OUTPUT_RULE,release,$(arc
 
 build-debug: $(CURDIR)/bin/debug/$(GOOS)/$(ARCH_OUT)/$(OUTFILE)
 build-release: $(CURDIR)/bin/release/$(GOOS)/$(ARCH_OUT)/$(OUTFILE)
+
+install: build-release
+	@mkdir -p "$(DESTDIR)$(BINDIR)"
+	@cp "$(CURDIR)/bin/release/$(GOOS)/$(ARCH_OUT)/$(OUTFILE)" "$(DESTDIR)$(BINDIR)/$(OUTFILE)"
+ifneq ($(GOOS),windows)
+	@chmod 755 "$(DESTDIR)$(BINDIR)/$(OUTFILE)"
+endif
+	@echo "Installed $(OUTFILE) to $(DESTDIR)$(BINDIR)"
 
 build-debug-x86: $(CURDIR)/bin/debug/$(GOOS)/x86/$(OUTFILE)
 build-debug-x64: $(CURDIR)/bin/debug/$(GOOS)/x64/$(OUTFILE)
