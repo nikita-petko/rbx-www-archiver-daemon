@@ -191,7 +191,13 @@ func syncGitRemote(ctx context.Context, root, remoteURL string, extraEnv []strin
 		return nil
 	}
 	if _, err := runGit(ctx, root, "merge", "--ff-only", "origin/"+branch); err != nil {
-		return fmt.Errorf("fast-forward local archive from GitHub branch %q: %w", branch, err)
+		if !strings.Contains(err.Error(), "refusing to merge unrelated histories") {
+			return fmt.Errorf("fast-forward local archive from GitHub branch %q: %w", branch, err)
+		}
+		if _, mergeErr := runGit(ctx, root, "merge", "--allow-unrelated-histories", "--no-edit", "origin/"+branch); mergeErr != nil {
+			_, _ = runGit(ctx, root, "merge", "--abort")
+			return fmt.Errorf("merge unrelated local and GitHub histories for branch %q: %w", branch, mergeErr)
+		}
 	}
 	return nil
 }

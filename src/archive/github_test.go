@@ -221,6 +221,45 @@ func TestSyncGitRemoteFastForwardsAndChecksOutRemoteBranch(t *testing.T) {
 	}
 }
 
+func TestSyncGitRemoteMergesUnrelatedHistories(t *testing.T) {
+	setTestGitIdentity(t)
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	if output, err := exec.Command("git", "init", "--quiet", "--bare", remote).CombinedOutput(); err != nil {
+		t.Fatalf("initialize bare remote: %v: %s", err, output)
+	}
+	source := t.TempDir()
+	runGitTest(t, source, "init", "--quiet", "-b", "master")
+	if err := os.WriteFile(filepath.Join(source, "remote.txt"), []byte("remote"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, source, "add", "remote.txt")
+	runGitTest(t, source, "commit", "--quiet", "-m", "remote archive")
+	if err := pushGitRemote(context.Background(), source, remote, "HEAD:refs/heads/master", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	local := filepath.Join(t.TempDir(), "archive")
+	if err := os.MkdirAll(local, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, local, "init", "--quiet", "-b", "master")
+	if err := os.WriteFile(filepath.Join(local, "local.txt"), []byte("local"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, local, "add", "local.txt")
+	runGitTest(t, local, "commit", "--quiet", "-m", "local archive")
+
+	if err := syncGitRemote(context.Background(), local, remote, nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"local.txt": "local", "remote.txt": "remote"} {
+		contents, err := os.ReadFile(filepath.Join(local, name))
+		if err != nil || string(contents) != want {
+			t.Fatalf("synced %s = %q, %v", name, contents, err)
+		}
+	}
+}
+
 func TestWriteGitHubSyncStatusOutsideArchiveCommits(t *testing.T) {
 	root := t.TempDir()
 	runGitTest(t, root, "init", "--quiet")
