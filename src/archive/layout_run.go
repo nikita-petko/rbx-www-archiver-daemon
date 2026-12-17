@@ -126,6 +126,16 @@ func prepareLayoutRunWithPathOptions(root string, mode LayoutMode, metadata Page
 			}
 			sourceMap.ArchivePath = filepath.ToSlash(filepath.Join(targetDir, "source-maps", filename))
 		}
+		if mode == LayoutGit {
+			metadataPath := filepath.Join(root, targetDir, "metadata.json")
+			existingMetadata, err := readBundleMetadata(metadataPath)
+			if err != nil {
+				return nil, fmt.Errorf("read existing bundle metadata: %w", err)
+			}
+			if existingMetadata != nil {
+				bundle.ReferringPages = mergeUniqueStrings(existingMetadata.ReferringPages, bundle.ReferringPages)
+			}
+		}
 		if err := overwriteJSON(filepath.Join(stagedDir, "metadata.json"), bundle); err != nil {
 			return nil, err
 		}
@@ -291,6 +301,36 @@ func PrepareBatchSourceTree(root string, updates []BatchSourceContribution) (_ *
 		prepared.add(staged, sourcePath)
 	}
 	return prepared, nil
+}
+
+func readBundleMetadata(path string) (*BundleMetadata, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var metadata BundleMetadata
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return nil, err
+	}
+	return &metadata, nil
+}
+
+func mergeUniqueStrings(existing, added []string) []string {
+	merged := make([]string, 0, len(existing)+len(added))
+	seen := make(map[string]struct{}, len(existing)+len(added))
+	for _, values := range [][]string{existing, added} {
+		for _, value := range values {
+			if _, ok := seen[value]; ok {
+				continue
+			}
+			seen[value] = struct{}{}
+			merged = append(merged, value)
+		}
+	}
+	return merged
 }
 
 func overwriteJSON(path string, value any) error {

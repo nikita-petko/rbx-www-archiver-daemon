@@ -602,17 +602,24 @@ func runGitWithInput(ctx context.Context, root string, extraEnv []string, input 
 	}
 	if len(extraEnv) > 0 {
 		overrides := make(map[string]string, len(extraEnv))
+		unset := make(map[string]bool)
 		for _, entry := range extraEnv {
 			name, value, ok := strings.Cut(entry, "=")
-			if !ok || name == "" {
+			if name == "" {
 				return nil, fmt.Errorf("invalid Git environment override %q", name)
 			}
-			overrides[name] = value
+			if ok {
+				overrides[name] = value
+				delete(unset, name)
+			} else {
+				delete(overrides, name)
+				unset[name] = true
+			}
 		}
 		environment := make([]string, 0, len(os.Environ())+len(overrides))
 		for _, entry := range os.Environ() {
 			name, _, ok := strings.Cut(entry, "=")
-			if !ok {
+			if !ok || unset[name] {
 				continue
 			}
 			if value, overridden := overrides[name]; overridden {

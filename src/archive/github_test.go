@@ -2,6 +2,8 @@ package archive
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -96,6 +98,67 @@ func TestValidateGitHubConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGitHubPushDisablesCurlTrace(t *testing.T) {
+	t.Setenv("GIT_CURL_VERBOSE", "1")
+	t.Setenv("GIT_TRACE_CURL", "1")
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	env, cleanup, err := githubPushEnvironment(GitHubConfig{
+		RemoteURL: "https://github.com/owner/repository.git",
+		Username:  "archive-bot",
+		Token:     "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	_, err = runGitWithEnv(context.Background(), t.TempDir(), env, "ls-remote", server.URL+"/repo")
+	if err == nil {
+		t.Fatal("expected the local HTTP server to reject the request")
+	}
+	if strings.Contains(err.Error(), "== Info:") || strings.Contains(err.Error(), "Send header:") {
+		t.Fatal("Git curl tracing was not disabled")
+	}
+}
+
+func TestGitHubHTTPSAskpass(t *testing.T) {
+	config := GitHubConfig{
+		RemoteURL: "https://github.com/owner/repository.git",
+		Username:  "archive-bot",
+		Token:     "test-token",
+	}
+	env, cleanup, err := githubPushEnvironment(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	for _, input := range []string{
+		"protocol=https\nhost=github.com\n\n",
+		"protocol=https\nhost=github.com\nusername=archive-bot\n\n",
+	} {
+		output, err := runGitWithInput(context.Background(), t.TempDir(), env, []byte(input), "-c", "credential.helper=", "-c", "credential.interactive=always", "credential", "fill")
+		if err != nil {
+			t.Fatalf("Git credential fill: %v", err)
+		}
+		if !strings.Contains(string(output), "username=archive-bot\n") ||
+			!strings.Contains(string(output), "password=test-token\n") {
+			t.Fatal("Git credential fill did not return the configured credentials")
+		}
+	}
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "GIT_ASKPASS=") {
+			command := exec.Command(strings.TrimPrefix(entry, "GIT_ASKPASS="), "Password for 'https://archive-bot@github.com.evil.example': ")
+			command.Env = append(os.Environ(), env...)
+			if err := command.Run(); err == nil {
+				t.Fatal("askpass accepted a non-GitHub host")
+			}
+			return
+		}
+	}
+	t.Fatal("GIT_ASKPASS is missing")
 }
 
 func TestPushGitRemoteToLocalBareRepository(t *testing.T) {

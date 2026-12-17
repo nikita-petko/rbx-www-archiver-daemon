@@ -215,7 +215,7 @@ func githubPushEnvironment(config GitHubConfig) ([]string, func(), error) {
 		"GIT_TRACE=0",
 		"GIT_TRACE_CURL=0",
 		"GIT_TRACE_PACKET=0",
-		"GIT_CURL_VERBOSE=0",
+		"GIT_CURL_VERBOSE",
 		"LC_ALL=C",
 	}
 	switch remoteType, _ := githubRemoteType(config.RemoteURL); remoteType {
@@ -224,6 +224,7 @@ func githubPushEnvironment(config GitHubConfig) ([]string, func(), error) {
 case "$1" in
   "Username for 'https://github.com': ") printf '%s\n' "$ARCHIVER_GITHUB_USERNAME" ;;
   "Password for 'https://github.com': ") printf '%s\n' "$ARCHIVER_GITHUB_TOKEN" ;;
+  "Password for 'https://${ARCHIVER_GITHUB_USERNAME}@github.com': ") printf '%s\n' "$ARCHIVER_GITHUB_TOKEN" ;;
   *) exit 1 ;;
 esac
 `)

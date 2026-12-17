@@ -155,6 +155,36 @@ cd src
 go run -mod=vendor main.go --help
 ```
 
+### systemd timer
+
+The `systemd/` directory contains a one-shot service and a persistent timer
+that runs it every five minutes. Install the release binary, create the
+dedicated service account, and install the page configuration and units:
+
+```sh
+sudo make install
+sudo useradd --system --home-dir /var/lib/rbx-www-archiver-daemon \
+  --create-home --user-group --shell /usr/sbin/nologin rbx-www-archiver
+sudo install -d -m 0755 /etc/rbx-www-archiver-daemon
+sudo install -m 0644 config/page-registry.json \
+  /etc/rbx-www-archiver-daemon/page-registry.json
+sudo install -m 0644 config/path-page-names.json \
+  /etc/rbx-www-archiver-daemon/path-page-names.json
+sudo install -o root -g root -m 0600 etc/rbx-www-archiver-daemon.env.example \
+  /etc/rbx-www-archiver-daemon.env
+sudo install -m 0644 systemd/rbx-www-archiver-daemon.service \
+  systemd/rbx-www-archiver-daemon.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now rbx-www-archiver-daemon.timer
+```
+
+The timer catches up one missed run after downtime. Edit
+`/etc/rbx-www-archiver-daemon.env` to choose profiles or routes; set
+`ROBLOX_AUTH_COOKIE` only for authenticated crawls. Keep the file root-readable
+only because it may contain credentials. It uses systemd `EnvironmentFile`
+syntax, not shell syntax. Check logs with
+`journalctl -u rbx-www-archiver-daemon.service`.
+
 The page registry and path-to-page-name map are loaded at startup. From `src`,
 pass their repository-root paths explicitly when running the daemon:
 

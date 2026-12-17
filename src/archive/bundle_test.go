@@ -66,6 +66,55 @@ func TestLayoutPageAndMiscAssetPathsCanOmitRegistryKey(t *testing.T) {
 	}
 }
 
+func TestGitBundleMetadataPreservesReferringPagesAcrossPageUpdates(t *testing.T) {
+	root := t.TempDir()
+	bundleURL := "https://www.roblox.com/shared.js"
+	for _, page := range []struct {
+		key      string
+		referrer string
+		crawlID  string
+	}{
+		{key: "landing", referrer: "landing/unauthenticated", crawlID: "run-1"},
+		{key: "home", referrer: "home/unauthenticated", crawlID: "run-2"},
+	} {
+		metadata := PageMetadata{
+			CrawlID: page.crawlID, RegistryKey: page.key, AccessProfile: "unauthenticated",
+			IdentityClassification: IdentityControl, ObservedInternalPageName: "Home",
+			Bundles: []BundleMetadata{{
+				BundleName: "Shared", AssetType: "javascript", URL: bundleURL,
+				FetchStatus: "archived", SourceMapStatus: "not_found",
+				ReferringPages: []string{page.referrer}, Content: []byte("window.shared = true;"),
+			}},
+		}
+		prepared, err := PrepareLayoutRunWithPathOptions(
+			root, LayoutGit, metadata, []byte("<html></html>"), nil, nil, true,
+			SourceLayoutDefault, true,
+		)
+		if err != nil {
+			t.Fatalf("prepare page %s: %v", page.key, err)
+		}
+		if err := prepared.Publish(); err != nil {
+			t.Fatalf("publish page %s: %v", page.key, err)
+		}
+		if err := prepared.Finish(true); err != nil {
+			t.Fatalf("finish page %s: %v", page.key, err)
+		}
+	}
+
+	metadataPath := filepath.Join(root, "bundles", "Shared", "javascript", "unauthenticated", "metadata.json")
+	data, err := os.ReadFile(metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted BundleMetadata
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(persisted.ReferringPages, ","), "landing/unauthenticated,home/unauthenticated"; got != want {
+		t.Fatalf("bundle referring pages = %q; want %q", got, want)
+	}
+}
+
 func TestPrepareLayoutRunCanOmitRegistryKeyFromPaths(t *testing.T) {
 	root := t.TempDir()
 	metadata := PageMetadata{

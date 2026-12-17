@@ -1,0 +1,20 @@
+[Unit]
+Description=Roblox web archive crawl
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=rbx-www-archiver
+Group=rbx-www-archiver
+EnvironmentFile=/etc/rbx-www-archiver-daemon.env
+WorkingDirectory=/var/lib/rbx-www-archiver-daemon
+StateDirectory=rbx-www-archiver-daemon
+StateDirectoryMode=0750
+UMask=0027
+ExecStart=/usr/local/bin/rbx-www-archiver-daemon --pulse
+TimeoutStartSec=infinity
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
