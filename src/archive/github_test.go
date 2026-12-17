@@ -188,6 +188,39 @@ func TestPushGitRemoteToLocalBareRepository(t *testing.T) {
 	}
 }
 
+func TestSyncGitRemoteFastForwardsAndChecksOutRemoteBranch(t *testing.T) {
+	setTestGitIdentity(t)
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	if output, err := exec.Command("git", "init", "--quiet", "--bare", remote).CombinedOutput(); err != nil {
+		t.Fatalf("initialize bare remote: %v: %s", err, output)
+	}
+	source := t.TempDir()
+	runGitTest(t, source, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(source, "page.html"), []byte("remote snapshot"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, source, "add", "page.html")
+	runGitTest(t, source, "commit", "--quiet", "-m", "remote archive")
+	if err := pushGitRemote(context.Background(), source, remote, "HEAD:refs/heads/main", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	local := filepath.Join(t.TempDir(), "archive")
+	if err := os.MkdirAll(local, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, local, "init", "--quiet")
+	if err := syncGitRemote(context.Background(), local, remote, nil); err != nil {
+		t.Fatal(err)
+	}
+	if branch := strings.TrimSpace(string(runGitTest(t, local, "branch", "--show-current"))); branch != "main" {
+		t.Fatalf("local branch = %q; want main", branch)
+	}
+	if contents, err := os.ReadFile(filepath.Join(local, "page.html")); err != nil || string(contents) != "remote snapshot" {
+		t.Fatalf("synced page = %q, %v", contents, err)
+	}
+}
+
 func TestWriteGitHubSyncStatusOutsideArchiveCommits(t *testing.T) {
 	root := t.TempDir()
 	runGitTest(t, root, "init", "--quiet")

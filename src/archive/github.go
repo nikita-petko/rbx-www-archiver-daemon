@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -98,6 +99,101 @@ func PushGitHub(ctx context.Context, root string, config GitHubConfig) (string, 
 		return commitSHA, redactGitHubPushError(err, config)
 	}
 	return commitSHA, nil
+}
+
+// SyncGitHub synchronizes the local archive repository with its configured
+// GitHub repository before a crawl starts.
+func SyncGitHub(ctx context.Context, root string, config GitHubConfig) error {
+	if err := ValidateGitHubConfig(config); err != nil {
+		return err
+	}
+	rootPath, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve archive root before GitHub sync: %w", err)
+	}
+	if err := os.MkdirAll(rootPath, 0755); err != nil {
+		return fmt.Errorf("create archive root before GitHub sync: %w", err)
+	}
+	if err := ensureArchiveRepository(ctx, rootPath); err != nil {
+		return fmt.Errorf("prepare archive repository before GitHub sync: %w", err)
+	}
+	extraEnv, cleanup, err := githubPushEnvironment(config)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if err := syncGitRemote(ctx, rootPath, config.RemoteURL, extraEnv); err != nil {
+		return fmt.Errorf("GitHub sync failed: %s", redactGitHubError(err, config))
+	}
+	return nil
+}
+
+func syncGitRemote(ctx context.Context, root, remoteURL string, extraEnv []string) error {
+	if _, err := runGit(ctx, root, "remote", "get-url", "origin"); err != nil {
+		if _, err := runGitWithEnv(ctx, root, extraEnv, "remote", "add", "origin", remoteURL); err != nil {
+			return fmt.Errorf("configure GitHub remote: %w", err)
+		}
+	} else if _, err := runGitWithEnv(ctx, root, extraEnv, "remote", "set-url", "origin", remoteURL); err != nil {
+		return fmt.Errorf("update GitHub remote: %w", err)
+	}
+	if output, err := runGit(ctx, root, "status", "--porcelain", "--untracked-files=no"); err != nil {
+		return fmt.Errorf("check archive worktree before GitHub sync: %w", err)
+	} else if strings.TrimSpace(string(output)) != "" {
+		return fmt.Errorf("archive worktree has tracked changes; refusing to synchronize GitHub")
+	}
+	if _, err := runGitWithEnv(ctx, root, extraEnv, "-c", "credential.helper=", "fetch", "--prune", "origin"); err != nil {
+		return fmt.Errorf("fetch GitHub repository: %w", err)
+	}
+
+	branchesOutput, err := runGit(ctx, root, "for-each-ref", "--format=%(refname:strip=3)", "refs/remotes/origin/")
+	if err != nil {
+		return fmt.Errorf("list fetched GitHub branches: %w", err)
+	}
+	branches := make(map[string]bool)
+	for _, branch := range strings.Split(strings.TrimSpace(string(branchesOutput)), "\n") {
+		if branch != "" && branch != "HEAD" {
+			branches[branch] = true
+		}
+	}
+	if len(branches) == 0 {
+		return nil
+	}
+
+	branchOutput, _ := runGit(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
+	branch := strings.TrimSpace(string(branchOutput))
+	if !branches[branch] {
+		headOutput, headErr := runGit(ctx, root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+		if headErr == nil {
+			branch = strings.TrimPrefix(strings.TrimSpace(string(headOutput)), "origin/")
+		}
+	}
+	if !branches[branch] {
+		candidates := make([]string, 0, len(branches))
+		for candidate := range branches {
+			candidates = append(candidates, candidate)
+		}
+		sort.Strings(candidates)
+		branch = candidates[0]
+	}
+	if branch == "" {
+		return fmt.Errorf("GitHub repository has no usable branch")
+	}
+
+	current := strings.TrimSpace(string(branchOutput))
+	_, hasHead, err := gitHead(ctx, root)
+	if err != nil {
+		return fmt.Errorf("inspect local archive HEAD before GitHub sync: %w", err)
+	}
+	if current != branch || !hasHead {
+		if _, err := runGit(ctx, root, "checkout", "--quiet", "-B", branch, "--track", "origin/"+branch); err != nil {
+			return fmt.Errorf("check out synchronized GitHub branch %q: %w", branch, err)
+		}
+		return nil
+	}
+	if _, err := runGit(ctx, root, "merge", "--ff-only", "origin/"+branch); err != nil {
+		return fmt.Errorf("fast-forward local archive from GitHub branch %q: %w", branch, err)
+	}
+	return nil
 }
 
 func pushGitRemote(ctx context.Context, root, remoteURL, refspec string, extraEnv []string) error {
@@ -288,11 +384,15 @@ func writeGitHelper(pattern, contents string) (string, func(), error) {
 }
 
 func redactGitHubPushError(err error, config GitHubConfig) error {
+	return fmt.Errorf("GitHub push failed: %s", redactGitHubError(err, config))
+}
+
+func redactGitHubError(err error, config GitHubConfig) string {
 	message := err.Error()
 	if config.Token != "" {
 		message = strings.ReplaceAll(message, config.Token, "[redacted]")
 		encodedCredentials := base64.StdEncoding.EncodeToString([]byte(config.Username + ":" + config.Token))
 		message = strings.ReplaceAll(message, encodedCredentials, "[redacted]")
 	}
-	return fmt.Errorf("GitHub push failed: %s", message)
+	return message
 }

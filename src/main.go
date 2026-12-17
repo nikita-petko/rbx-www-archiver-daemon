@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -57,6 +58,17 @@ func main() {
 	}
 	work := func(ctx context.Context) error {
 		started := time.Now()
+		githubConfig := archive.GitHubConfig{
+			RemoteURL:  *flags.GitHubRemoteURL,
+			Username:   *flags.GitHubUsername,
+			Token:      os.Getenv("GITHUB_TOKEN"),
+			SSHKeyPath: *flags.GitHubSSHKeyPath,
+		}
+		if *flags.GitHubIntegrationEnabled {
+			if err := archive.SyncGitHub(ctx, *flags.ArchiveRoot, githubConfig); err != nil {
+				return fmt.Errorf("synchronize archive from GitHub: %w", err)
+			}
+		}
 		pages, warning, err := crawler.SelectCrawlPages(ctx, pageRegistry, *flags.PageKeys, *flags.AccessProfiles, os.Getenv("ROBLOX_AUTH_COOKIE"))
 		if err != nil {
 			glog.Infof("Crawl summary\n  Result:       preflight failed\n  Started:      %s | elapsed: %s", started.UTC().Format(time.RFC3339), time.Since(started).Round(time.Millisecond))
@@ -87,12 +99,7 @@ func main() {
 				MaxCommittedMemoryBytes:    *flags.MaxCommittedMemoryBytes,
 				ZeroMeansUnlimited:         true,
 			},
-			GitHubConfig: archive.GitHubConfig{
-				RemoteURL:  *flags.GitHubRemoteURL,
-				Username:   *flags.GitHubUsername,
-				Token:      os.Getenv("GITHUB_TOKEN"),
-				SSHKeyPath: *flags.GitHubSSHKeyPath,
-			},
+			GitHubConfig: githubConfig,
 		}, *flags.MaxConcurrency)
 	}
 

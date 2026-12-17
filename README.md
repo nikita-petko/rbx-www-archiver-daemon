@@ -415,9 +415,12 @@ Enable it with `--github-integration-enabled` or
 SSH URL on `github.com`. For HTTPS, provide `GITHUB_USERNAME` and the token
 through `GITHUB_TOKEN` (the token is environment-only; there is no token flag).
 For SSH, set `GITHUB_SSH_KEY_PATH` and use an SSH remote; do not set HTTPS
-credentials at the same time. A remote push failure does not undo a successful
-local archive commit. The attempt result is recorded outside the archive
-worktree under `.git/archiver-sync-status/`.
+credentials at the same time. Before each crawl, the local archive is
+automatically fetched and fast-forwarded from the remote, allowing the same
+archive to be used safely on multiple machines. Tracked local changes or
+diverged history stop the crawl rather than being overwritten. A remote push
+failure does not undo a successful local archive commit. The attempt result is
+recorded outside the archive worktree under `.git/archiver-sync-status/`.
 
 ### Example: one-shot run
 
