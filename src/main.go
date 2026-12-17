@@ -73,6 +73,7 @@ func main() {
 			ChangeDetectionBundleLinksOnly: *flags.ChangeDetectionBundleLinksOnly,
 			GitIntegrationEnabled:          *flags.GitIntegrationEnabled,
 			GitCommitFilter:                *flags.GitCommitFilter,
+			GitCommitCategorization:        *flags.GitCommitCategorization,
 			GitHubIntegrationEnabled:       *flags.GitHubIntegrationEnabled,
 			LayoutMode:                     mode,
 			OmitRegistryKeyFromPaths:       *flags.OmitRegistryKeyFromPaths,

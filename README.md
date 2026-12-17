@@ -405,7 +405,9 @@ are still written locally for crawl continuity. Set `--git-commit-filter` or
 or `bundle:js`, `bundle:css`, `bundle:metadata`, `bundle:source-map`; `pages`
 or `page:html`, `page:metadata`; and `misc-assets`, `sources`, or `state`.
 Providing selectors includes only matching files; use `all` to include state
-and every other archive artifact.
+and every other archive artifact. Set `--git-commit-categorization` or
+`GIT_COMMIT_CATEGORIZATION=true` to split selected artifacts into separate
+commits for pages, bundles, miscellaneous assets, sources, and state.
 
 GitHub synchronization is also optional and requires local Git integration.
 Enable it with `--github-integration-enabled` or
@@ -468,6 +470,7 @@ defaults are relative to the process working directory.
 | `--omit-registry-key-from-paths` | `OMIT_REGISTRY_KEY_FROM_PATHS` | `false` |
 | `--git-integration-enabled` | `GIT_INTEGRATION_ENABLED` | `false` |
 | `--git-commit-filter` | `GIT_COMMIT_FILTER` | Empty commits all artifacts except state |
+| `--git-commit-categorization` | `GIT_COMMIT_CATEGORIZATION` | `false`; split commits by artifact category |
 | `--github-integration-enabled` | `GITHUB_INTEGRATION_ENABLED` | `false`; requires local Git integration |
 | `--github-remote-url` | `GITHUB_REMOTE_URL` | Empty; GitHub HTTPS or SSH remote |
 | `--github-username` | `GITHUB_USERNAME` | Empty; HTTPS authentication |

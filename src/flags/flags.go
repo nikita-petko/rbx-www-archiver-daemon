@@ -75,6 +75,9 @@ var (
 	// GitCommitFilter selects archive artifacts committed by local Git integration.
 	GitCommitFilter = flag.String("git-commit-filter", "", "Comma-separated Git commit selectors (for example bundles:js,page:html); empty commits everything except state. (environment variable: GIT_COMMIT_FILTER)")
 
+	// GitCommitCategorization splits local Git commits by archive artifact category.
+	GitCommitCategorization = flag.Bool("git-commit-categorization", false, "Split local Git commits by archive artifact category. (environment variable: GIT_COMMIT_CATEGORIZATION)")
+
 	// GitHubIntegrationEnabled pushes successful local archive commits to GitHub.
 	GitHubIntegrationEnabled = flag.Bool("github-integration-enabled", false, "Push successful local archive commits to GitHub. (environment variable: GITHUB_INTEGRATION_ENABLED)")
 
@@ -133,6 +136,7 @@ const FlagsUsageString string = `
 	[--max-committed-memory-bytes[=0]]
 	[--archive-layout[=historical]]
 	[--git-commit-filter[=]]
+	[--git-commit-categorization[=false]]
 	[--omit-registry-key-from-paths[=false]]
 	[--source-layout[=default]]
 	[--github-integration-enabled[=false]] [--github-remote-url[=]] [--github-username[=]] [--github-ssh-key-path[=]]

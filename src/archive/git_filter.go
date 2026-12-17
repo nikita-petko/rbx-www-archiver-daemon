@@ -12,6 +12,44 @@ type GitCommitFilter struct {
 	selectors                    map[string]map[string]struct{}
 }
 
+// CategorizedFilterValues returns one filter value for each selected commit
+// category, in stable commit order.
+func (filter GitCommitFilter) CategorizedFilterValues() []string {
+	categories := []string{"pages", "bundles", "misc-assets", "sources", "state"}
+	values := make([]string, 0, len(categories))
+	for _, category := range categories {
+		if filter.includeAll {
+			values = append(values, category)
+			continue
+		}
+		if filter.defaultEverythingExceptState {
+			if category == "state" {
+				continue
+			}
+			values = append(values, category)
+			continue
+		}
+		subcategories := filter.selectors[category]
+		if len(subcategories) == 0 {
+			continue
+		}
+		if _, all := subcategories[""]; all {
+			values = append(values, category)
+			continue
+		}
+		selectedValues := make([]string, 0, len(subcategories))
+		for _, subcategory := range []string{"html", "metadata", "js", "css", "source-map", "asset", "tree"} {
+			if _, selected := subcategories[subcategory]; selected {
+				selectedValues = append(selectedValues, category+":"+subcategory)
+			}
+		}
+		if len(selectedValues) > 0 {
+			values = append(values, strings.Join(selectedValues, ","))
+		}
+	}
+	return values
+}
+
 func ParseGitCommitFilter(value string) (GitCommitFilter, error) {
 	filter := GitCommitFilter{selectors: make(map[string]map[string]struct{})}
 	if strings.TrimSpace(value) == "" {

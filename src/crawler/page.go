@@ -34,6 +34,7 @@ const maxPageResponseBytes = 10 << 20
 type RunOptions struct {
 	GitIntegrationEnabled          bool
 	GitCommitFilter                string
+	GitCommitCategorization        bool
 	GitHubIntegrationEnabled       bool
 	DownloadRobloxSources          bool
 	ChangeDetectionBundleLinksOnly bool
@@ -527,8 +528,8 @@ func finishBatchCommit(ctx context.Context, archiveRoot string, options RunOptio
 		})
 	}
 	started := time.Now()
-	committed, err := archive.CommitBatchWithFilter(ctx, archiveRoot,
-		fmt.Sprintf("Archive crawl batch (%d pages)", len(entries)), commits, options.GitCommitFilter)
+	committed, err := archive.CommitBatchWithFilterAndCategorization(ctx, archiveRoot,
+		fmt.Sprintf("Archive crawl batch (%d pages)", len(entries)), commits, options.GitCommitFilter, options.GitCommitCategorization)
 	elapsed := time.Since(started)
 	if err == nil {
 		var finalizeErrors []error
@@ -1412,7 +1413,7 @@ func runPageWithOptions(ctx context.Context, site *registry.Registry, page regis
 			glog.V(51).Infof("Local Git commit starting page=%q profile=%s crawl=%s", page.Key, page.AccessProfile, metadata.CrawlID)
 			message := fmt.Sprintf("Archive page %s (%s) crawl %s", page.Key, page.AccessProfile, metadata.CrawlID)
 			stopCommit := measureDuration(&stats.commitStateTime)
-			committed, err := archive.CommitPageRunWithFilter(ctx, archiveRoot, message, prepared.Paths(), nextState, options.GitCommitFilter)
+			committed, err := archive.CommitPageRunWithFilterAndCategorization(ctx, archiveRoot, message, prepared.Paths(), nextState, options.GitCommitFilter, options.GitCommitCategorization)
 			stopCommit()
 			if err != nil {
 				return fmt.Errorf("page archived, but local Git commit failed; last-success state not advanced: %w", err)

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -44,6 +45,33 @@ func TestGitCommitFilterMatchesCategoriesAndSubcategories(t *testing.T) {
 	} {
 		if got := filter.IncludesPath(path); got != want {
 			t.Errorf("IncludesPath(%q) = %t; want %t", path, got, want)
+		}
+	}
+}
+
+func TestGitCommitFilterCategorizedValues(t *testing.T) {
+	tests := []struct {
+		filter string
+		want   []string
+	}{
+		{filter: "", want: []string{"pages", "bundles", "misc-assets", "sources"}},
+		{filter: "bundle:js,page:html,state", want: []string{"pages:html", "bundles:js", "state"}},
+		{filter: "bundle:js,bundle:css", want: []string{"bundles:js,bundles:css"}},
+		{filter: "all", want: []string{"pages", "bundles", "misc-assets", "sources", "state"}},
+	}
+	for _, test := range tests {
+		filter, err := ParseGitCommitFilter(test.filter)
+		if err != nil {
+			t.Fatalf("ParseGitCommitFilter(%q): %v", test.filter, err)
+		}
+		got := filter.CategorizedFilterValues()
+		if len(got) != len(test.want) {
+			t.Fatalf("CategorizedFilterValues(%q) = %v; want %v", test.filter, got, test.want)
+		}
+		for index := range got {
+			if got[index] != test.want[index] {
+				t.Errorf("CategorizedFilterValues(%q)[%d] = %q; want %q", test.filter, index, got[index], test.want[index])
+			}
 		}
 	}
 }
@@ -99,6 +127,7 @@ func TestCommitPageRunWithNoMatchingFilesWritesStateWithoutEmptyCommit(t *testin
 	if err := os.MkdirAll(filepath.Dir(pagePath), 0o755); err != nil {
 		t.Fatal(err)
 	}
+
 	if err := os.WriteFile(pagePath, []byte("<html></html>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -112,5 +141,40 @@ func TestCommitPageRunWithNoMatchingFilesWritesStateWithoutEmptyCommit(t *testin
 	}
 	if _, err := exec.Command("git", "-C", root, "rev-parse", "--verify", "HEAD").Output(); err == nil {
 		t.Fatal("filter with no matching artifacts created a commit")
+	}
+}
+
+func TestCommitPageRunWithCategorizationCreatesOneCommitPerCategory(t *testing.T) {
+	setTestGitIdentity(t)
+	root := t.TempDir()
+	paths := map[string]string{
+		filepath.Join(root, "pages", "home", "page.html"):      "<html></html>",
+		filepath.Join(root, "bundles", "home", "bundle.js"):    "js",
+		filepath.Join(root, "bundles", "home", "bundle.css"):   "css",
+		filepath.Join(root, "misc-assets", "home", "icon.png"): "png",
+	}
+	for path, content := range paths {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	committed, err := CommitPageRunWithFilterAndCategorization(context.Background(), root,
+		"archive categorized artifacts", []string{filepath.Join(root, "pages"), filepath.Join(root, "bundles"), filepath.Join(root, "misc-assets")},
+		testPageState("run-1"), "", true)
+	if err != nil || !committed {
+		t.Fatalf("CommitPageRunWithFilterAndCategorization() = %t, %v; want commits", committed, err)
+	}
+	log := strings.TrimSpace(string(runGitTest(t, root, "log", "--format=%s")))
+	if got := strings.Count(log, "\n") + 1; got != 3 {
+		t.Fatalf("categorized commit count = %d; want 3\n%s", got, log)
+	}
+	for _, category := range []string{"pages", "bundles", "misc-assets"} {
+		if !strings.Contains(log, "archive categorized artifacts ("+category+")") {
+			t.Errorf("categorized commit %q missing from log:\n%s", category, log)
+		}
 	}
 }

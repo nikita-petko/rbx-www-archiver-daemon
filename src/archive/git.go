@@ -231,6 +231,25 @@ func CommitPageRun(ctx context.Context, root, message string, paths []string, st
 	return err
 }
 
+func CommitPageRunWithFilterAndCategorization(ctx context.Context, root, message string, paths []string, state PageState, filterValue string, categorize bool) (bool, error) {
+	if !categorize {
+		return CommitPageRunWithFilter(ctx, root, message, paths, state, filterValue)
+	}
+	filter, err := ParseGitCommitFilter(filterValue)
+	if err != nil {
+		return false, err
+	}
+	committed := false
+	for _, categoryFilter := range filter.CategorizedFilterValues() {
+		categoryCommitted, err := CommitPageRunWithFilter(ctx, root, message+" ("+categoryFilter+")", paths, state, categoryFilter)
+		if err != nil {
+			return false, err
+		}
+		committed = committed || categoryCommitted
+	}
+	return committed, nil
+}
+
 func CommitPageRunWithFilter(ctx context.Context, root, message string, paths []string, state PageState, filterValue string) (bool, error) {
 	if strings.TrimSpace(root) == "" || strings.TrimSpace(message) == "" || len(paths) == 0 {
 		return false, fmt.Errorf("archive root, commit message, and page artifact paths are required")
@@ -312,6 +331,25 @@ func CommitPageRunWithFilter(ctx context.Context, root, message string, paths []
 func CommitBatch(ctx context.Context, root, message string, commits []BatchPageCommit) error {
 	_, err := CommitBatchWithFilter(ctx, root, message, commits, "")
 	return err
+}
+
+func CommitBatchWithFilterAndCategorization(ctx context.Context, root, message string, commits []BatchPageCommit, filterValue string, categorize bool) (bool, error) {
+	if !categorize {
+		return CommitBatchWithFilter(ctx, root, message, commits, filterValue)
+	}
+	filter, err := ParseGitCommitFilter(filterValue)
+	if err != nil {
+		return false, err
+	}
+	committed := false
+	for _, categoryFilter := range filter.CategorizedFilterValues() {
+		categoryCommitted, err := CommitBatchWithFilter(ctx, root, message+" ("+categoryFilter+")", commits, categoryFilter)
+		if err != nil {
+			return false, err
+		}
+		committed = committed || categoryCommitted
+	}
+	return committed, nil
 }
 
 func CommitBatchWithFilter(ctx context.Context, root, message string, commits []BatchPageCommit, filterValue string) (bool, error) {
