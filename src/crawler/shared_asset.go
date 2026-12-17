@@ -72,6 +72,10 @@ func (shared *sharedAssetFetches) fetchWithBudget(ctx context.Context, key asset
 		return cached
 	}
 	shared.mu.Lock()
+	if cached, ok := shared.cachedResultLocked(key, budget); ok {
+		shared.mu.Unlock()
+		return cached
+	}
 	if flight, ok := shared.inflight[key]; ok {
 		shared.joined++
 		shared.mu.Unlock()
@@ -110,6 +114,10 @@ func (shared *sharedAssetFetches) fetchWithBudget(ctx context.Context, key asset
 func (shared *sharedAssetFetches) cachedResult(key assetFlightKey, budget *assetCaptureBudget) (assetFlightResult, bool) {
 	shared.mu.Lock()
 	defer shared.mu.Unlock()
+	return shared.cachedResultLocked(key, budget)
+}
+
+func (shared *sharedAssetFetches) cachedResultLocked(key assetFlightKey, budget *assetCaptureBudget) (assetFlightResult, bool) {
 	cacheKey := assetCacheKeyFor(key)
 	entry, ok := shared.cached[cacheKey]
 	if !shared.cacheAssets || !ok {
